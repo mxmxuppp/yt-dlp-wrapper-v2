@@ -18,6 +18,7 @@ import queue
 import datetime
 import ipaddress
 import threading
+import urllib.error
 import urllib.request
 from typing import List, Dict, Any, Optional, Tuple, Set, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -46,10 +47,24 @@ from .subscription import fetch_subscription_text, parse_nodes_universal
 
 PROXY_SECTION = "Proxy"
 DEFAULT_SUB_URL = DEFAULT_SUBSCRIPTION_URL
-MAX_NODE_LATENCY_MS = 500           # strict admission cap during full subscription sync
-HEALTH_PROBE_MAX_LATENCY_MS = 1200  # background health hysteresis cap (avoids cold-TLS false timeouts)
+MAX_NODE_LATENCY_MS = 800           # admission cap during full subscription sync
+HEALTH_PROBE_MAX_LATENCY_MS = 1500  # background health hysteresis cap (avoids cold-TLS false timeouts)
 HEALTH_EVICT_FAIL_STREAK = 4        # consecutive probe failures required before permanent eviction
 HEALTH_OFFLINE_STREAK = 5
+ACTIVE_NEXT_CHECK_INTERVAL = 60.0   # re-verify active node YTM /next cleanliness at most once/min
+
+YTM_NEXT_PROBE_URL = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false&alt=json"
+YTM_NEXT_PROBE_BODY = json.dumps({
+    "context": {
+        "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": "1.20260707.12.00",
+            "hl": "en",
+            "gl": "US",
+        }
+    },
+    "videoId": "dQw4w9WgXcQ",
+}).encode("utf-8")
 
 GOOGLE_SW_DATA_URLS = [
     "https://www.youtube.com/sw.js_data",
@@ -207,6 +222,58 @@ def check_outbound_country(
     return country, ip
 
 
+def check_ytm_next_clean(
+    proxy_url: Optional[str] = f"http://127.0.0.1:{DEFAULT_LISTEN_PORT}",
+    timeout: float = 8.5,
+) -> Optional[bool]:
+    """
+    Verifies that a proxy node's egress IP is NOT hit by Google Sorry / anti-bot 403/429
+    on YouTube Music's /youtubei/v1/next endpoint (generate_204 passes even on banned IPs).
+    Note: Google Sorry frequently tarpit-delays 403 responses by ~6-7s, so default timeout is 8.5s
+    (clean nodes still return 200 JSON in ~0.3-1.5s).
+    Returns:
+      - True:  HTTP 200 with JSON response (clean IP for YTM queue/next).
+      - False: HTTP 403/429, HTML Sorry/captcha page, or tarpit read timeout.
+      - None:  Local proxy unreachable / connection refused (inconclusive).
+    """
+    handlers = []
+    if proxy_url:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(
+        YTM_NEXT_PROBE_URL,
+        data=YTM_NEXT_PROBE_BODY,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+            "Origin": "https://music.youtube.com",
+            "Referer": "https://music.youtube.com/",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "json" in ctype:
+                return True
+            snippet = resp.read(1024).decode("utf-8", errors="replace").lower()
+            if "text/html" in ctype or "sorry" in snippet or "automated queries" in snippet or "captcha" in snippet:
+                return False
+            return True
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429):
+            return False
+        return None
+    except TimeoutError:
+        return False
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), TimeoutError):
+            return False
+        return None
+    except Exception:
+        return None
+
+
 def clean_custom_proxies_text(raw_text: str) -> str:
     """Strips blank lines, comment lines, and duplicate lines for compact storage."""
     seen: Set[str] = set()
@@ -256,6 +323,7 @@ class ProxyManager:
         self._node_fail_streaks: Dict[str, int] = {}
         self._consecutive_global_fails: int = 0
         self._health_dirty: bool = False
+        self._last_next_check_ts: Dict[str, float] = {}
 
         self.load()
 
@@ -334,6 +402,7 @@ class ProxyManager:
             self._node_fail_streaks.clear()
             self._consecutive_global_fails = 0
             self._health_dirty = False
+            self._last_next_check_ts.clear()
 
             raw_nodes = self.store.get_compressed_json(PROXY_SECTION, "NodesCache", [])
             if isinstance(raw_nodes, list):
@@ -433,7 +502,7 @@ class ProxyManager:
         for n in nodes:
             if not (n.is_alive and n.is_active):
                 continue
-            if n.pool_status == "host_egress_match":
+            if n.pool_status in ("host_egress_match", "ytm_blocked"):
                 continue
             if not include_quarantined and n.pool_status == "quarantine":
                 continue
@@ -582,6 +651,7 @@ class ProxyManager:
             if not target:
                 return False
             self.current_node_tag = target.tag
+            self._last_next_check_ts.pop(target.tag, None)
             self.store.set_str(PROXY_SECTION, "CurrentNode", target.tag)
 
         if self.is_running:
@@ -754,6 +824,9 @@ class ProxyManager:
                 if n.is_alive and n.is_active and n.pool_status != "quarantine"
             )
 
+    def _check_ytm_next_clean(self, proxy_url: Optional[str], timeout: float = 8.5) -> Optional[bool]:
+        return check_ytm_next_clean(proxy_url=proxy_url, timeout=timeout)
+
     def probe_node_health(
         self,
         tag: str,
@@ -764,6 +837,8 @@ class ProxyManager:
         Uses hysteresis (HEALTH_PROBE_MAX_LATENCY_MS > MAX_NODE_LATENCY_MS) so normal cold-TLS jitter
         never evicts healthy nodes:
         - Updates live YT/YTM latencies on success and clears quarantine.
+        - Periodically checks YTM /youtubei/v1/next on the active node to catch Google Sorry 403/429 IPs
+          that still pass generate_204, switching away immediately.
         - If the active node degrades into (MAX_NODE_LATENCY_MS, max_latency_ms], switches to a faster
           available node without quarantining or evicting it.
         - On transient failures (< HEALTH_EVICT_FAIL_STREAK): switches away if active, keeps last valid
@@ -778,6 +853,7 @@ class ProxyManager:
             "healthy": False,
             "yt": None,
             "ytm": None,
+            "ytm_blocked": False,
             "evicted": False,
             "switched_to": None,
             "offline_suspected": False,
@@ -789,6 +865,8 @@ class ProxyManager:
             node = next((n for n in self.nodes if n.tag == tag), None)
             if node is None:
                 return out
+            is_active_node = (tag == self.current_node_tag)
+            last_next_ts = self._last_next_check_ts.get(tag, 0.0)
 
         delays = self.runner.clash_client.ping_services(tag, timeout_ms=max_latency_ms)
         yt = delays.get("youtube")
@@ -797,10 +875,21 @@ class ProxyManager:
         ytm_ok = ytm is not None and 0 < ytm <= max_latency_ms
         healthy = yt_ok and ytm_ok
 
+        # Check active node for Google Sorry 403/429 on YTM /next (throttled to once/min per node)
+        ytm_blocked = False
+        if healthy and is_active_node and (time.monotonic() - last_next_ts) >= ACTIVE_NEXT_CHECK_INTERVAL:
+            next_clean = self._check_ytm_next_clean(self.http_proxy_url, timeout=8.5)
+            with self._lock:
+                self._last_next_check_ts[tag] = time.monotonic()
+            if next_clean is False:
+                healthy = False
+                ytm_blocked = True
+
         out["checked"] = True
         out["healthy"] = healthy
         out["yt"] = yt
         out["ytm"] = ytm
+        out["ytm_blocked"] = ytm_blocked
 
         need_switch = False
         evicted = False
@@ -1037,7 +1126,7 @@ class ProxyManager:
             with self._lock:
                 candidates = self._filter_working_locked(self.nodes, strict=True, max_latency_ms=timeout_ms)
 
-            # 3. Parallel Egress GeoIP check via isolated worker ports
+            # 3. Parallel Egress GeoIP + YTM /next cleanliness check via isolated worker ports
             if resolve_egress and candidates:
                 host_c = self.get_host_country()
                 host_ip = self._host_ip
@@ -1046,14 +1135,23 @@ class ProxyManager:
                 for i in range(pool_size):
                     w_queue.put(i)
 
-                def _check_egress(node: ProxyNode) -> Tuple[Optional[str], Optional[str]]:
+                def _check_egress(node: ProxyNode) -> Tuple[Optional[str], Optional[str], Optional[bool]]:
                     wid = w_queue.get()
                     try:
                         sel = f"WORKER_{wid}"
                         w_url = f"http://127.0.0.1:{self.listen_port + DEFAULT_WORKER_PORT_OFFSET + wid}"
                         if not self.runner.clash_client.select_proxy(node.tag, selector=sel):
-                            return None, None
-                        return check_outbound_country(proxy_url=w_url, timeout=4.0)
+                            return None, None, None
+                        c, ip = check_outbound_country(proxy_url=w_url, timeout=4.0)
+                        cc = c.strip().upper() if c else None
+                        if (
+                            (host_c and cc == host_c)
+                            or (host_ip and ip and ip == host_ip)
+                            or (ip and is_ip_in_cloudflare(ip))
+                        ):
+                            return c, ip, None
+                        next_clean = self._check_ytm_next_clean(w_url, timeout=8.5)
+                        return c, ip, next_clean
                     finally:
                         w_queue.put(wid)
 
@@ -1069,9 +1167,9 @@ class ProxyManager:
                             return {"success": False, "cancelled": True, "error": "Синхронизация отменена", "working": 0}
                         node = futs[fut]
                         try:
-                            country, real_ip = fut.result()
+                            country, real_ip, next_clean = fut.result()
                         except Exception:
-                            country, real_ip = None, None
+                            country, real_ip, next_clean = None, None, None
 
                         if country or real_ip:
                             cc = country.strip().upper() if country else None
@@ -1086,6 +1184,8 @@ class ProxyManager:
                             elif cc:
                                 node.actual_country = cc
                                 node.country = cc
+                        if node.is_alive and next_clean is False:
+                            node.pool_status = "ytm_blocked"
                         e_done += 1
                         if egress_callback:
                             try:
@@ -1093,9 +1193,16 @@ class ProxyManager:
                             except Exception:
                                 pass
 
-            # 4. Final pruning: keep ONLY verified working nodes, sorted by latency
+            # 4. Final pruning: keep ONLY verified working & clean nodes, sorted by latency
             with self._lock:
                 final_working = self._filter_working_locked(candidates, strict=True, max_latency_ms=timeout_ms)
+                if not final_working:
+                    # Safety net: if every surviving node got YTM /next 403, keep them as degraded fallback
+                    # instead of wiping the entire pool to NO NODES.
+                    for n in candidates:
+                        if n.pool_status == "ytm_blocked":
+                            n.pool_status = "available"
+                    final_working = self._filter_working_locked(candidates, strict=True, max_latency_ms=timeout_ms)
                 final_working.sort(key=lambda n: n.latency_ms or 99999)
                 self.nodes = final_working
                 self.last_synced_at = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
@@ -1104,6 +1211,7 @@ class ProxyManager:
                 self._node_fail_streaks.clear()
                 self._consecutive_global_fails = 0
                 self._health_dirty = False
+                self._last_next_check_ts.clear()
                 self.is_syncing = False
                 compressed_bytes = self._save_locked()
 

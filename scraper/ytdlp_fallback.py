@@ -69,16 +69,27 @@ class YtdlpFallback:
         if not embedded_js:
             raise ScraperException("Нативный модуль QuickJS-ng недоступен.")
 
+        low_url = (url or "").strip().lower()
+        is_playlist_url = "/playlist" in low_url or (
+            "list=" in low_url
+            and "v=" not in low_url
+            and "youtu.be/" not in low_url
+            and "/shorts/" not in low_url
+            and "/live/" not in low_url
+            and "/embed/" not in low_url
+        )
+        use_flat = bool(extract_flat or is_playlist_url)
+
         ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "logger": _SilentYtdlpLogger(),
             "skip_download": True,
-            "extract_flat": "in_playlist" if extract_flat else False,
-            "noplaylist": False,
-            "socket_timeout": 8.0,
-            "retries": 1,
-            "fragment_retries": 1,
+            "extract_flat": "in_playlist" if use_flat else False,
+            "noplaylist": not is_playlist_url,
+            "socket_timeout": 5.0,
+            "retries": 0,
+            "fragment_retries": 0,
             "file_access_retries": 1,
             "extractor_args": {
                 "youtube": {"player_client": ["tv_samsung", "visionos", "web_embedded", "web"]}
@@ -99,12 +110,17 @@ class YtdlpFallback:
                         return authed_meta
                     authed_fallback = authed_meta
             except LoginRequiredError:
-                pass
+                if cancel_event and cancel_event.is_set():
+                    raise ScraperException("Запрос отменен")
             except ScraperException:
                 if cancel_event and cancel_event.is_set():
                     raise
             except Exception:
-                pass
+                if cancel_event and cancel_event.is_set():
+                    raise ScraperException("Запрос отменен")
+
+        if cancel_event and cancel_event.is_set():
+            raise ScraperException("Запрос отменен")
 
         ydl_opts.pop("cookiefile", None)
         try:
@@ -136,19 +152,6 @@ class YtdlpFallback:
             raise GeoBlockError(f"yt-dlp: контент заблокирован в регионе ({e})") from e
         except (yt_dlp.utils.ExtractorError, yt_dlp.utils.DownloadError) as e:
             msg = str(e).lower()
-            if has_cookies and ("no longer valid" in msg or "confirm your age" in msg or "bot" in msg):
-                if cancel_event and cancel_event.is_set():
-                    raise ScraperException("Запрос отменен")
-                retry_opts = dict(ydl_opts)
-                retry_opts.pop("cookiefile", None)
-                try:
-                    with yt_dlp.YoutubeDL(retry_opts) as retry_ydl:
-                        retry_info = retry_ydl.extract_info(url, download=False)
-                    if retry_info:
-                        return self._normalize_ytdlp_info(retry_info, elapsed=round((time.time() - t0) * 1000), proxy_url=proxy_url, original_url=url)
-                except Exception:
-                    pass
-
             if any(k in msg for k in ("login", "sign in", "private", "cookies", "confirm your age")):
                 raise LoginRequiredError(f"Требуется авторизация в YouTube (обновите куки в CookHook): {e}") from e
             if any(k in msg for k in ("not found", "unavailable", "deleted")):

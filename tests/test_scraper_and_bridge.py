@@ -235,6 +235,157 @@ class TestScraperPipeline:
         assert res.used_proxy is False
         assert seen_proxies and all(p is None for p in seen_proxies)
 
+    def test_fast_innertube_win_does_not_spawn_ytdlp(self, monkeypatch):
+        from scraper.models import StreamFormat
+
+        ytdlp_calls = []
+        pipe = ScraperPipeline(cache=MetadataCache())
+        monkeypatch.setattr(pipe, "is_direct_allowed", lambda svc: True)
+        monkeypatch.setattr(
+            pipe.youtube_scraper,
+            "scrape",
+            lambda *a, **kw: MediaMetadata(
+                id="fast1234567",
+                title="Fast",
+                formats=[
+                    StreamFormat(format_id="137", url="https://ex/137", height=1080, has_video=True, has_audio=False),
+                    StreamFormat(format_id="251", url="https://ex/251", has_video=False, has_audio=True),
+                ],
+            ),
+        )
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", lambda *a, **kw: ytdlp_calls.append(a))
+
+        try:
+            res = pipe.scrape("https://www.youtube.com/watch?v=fast1234567", use_cache=False)
+        finally:
+            pipe.close()
+
+        assert res.success is True
+        assert ytdlp_calls == []
+
+    def test_no_pool_starvation_after_many_hung_scrapes(self, monkeypatch):
+        from scraper.models import StreamFormat
+
+        pipe = ScraperPipeline(cache=MetadataCache(), overall_timeout=10.0)
+        monkeypatch.setattr(pipe, "is_direct_allowed", lambda svc: True)
+
+        hang_mode = {"hang": True}
+
+        def fake_scrape(*args, **kwargs):
+            if hang_mode["hang"]:
+                time.sleep(3.0)
+            return MediaMetadata(
+                id="ok123456789",
+                title="Recovered",
+                formats=[
+                    StreamFormat(format_id="137", url="https://ex/137", height=1080, has_video=True, has_audio=False),
+                    StreamFormat(format_id="251", url="https://ex/251", has_video=False, has_audio=True),
+                ],
+            )
+
+        monkeypatch.setattr(pipe.youtube_scraper, "scrape", fake_scrape)
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("skip")))
+
+        try:
+            # Fire 10 hung scrapes (more than old max_workers=8) and cancel each quickly
+            for idx in range(10):
+                ev = threading.Event()
+                threading.Timer(0.03, ev.set).start()
+                r = pipe.scrape(f"https://www.youtube.com/watch?v=hang{idx:07d}", use_cache=False, cancel_event=ev)
+                assert r.error_code == "CANCELLED"
+
+            # Next healthy scrape must complete immediately without waiting for hung workers
+            hang_mode["hang"] = False
+            t0 = time.monotonic()
+            ok = pipe.scrape("https://www.youtube.com/watch?v=ok123456789", use_cache=False)
+            elapsed = time.monotonic() - t0
+        finally:
+            pipe.close()
+
+        assert ok.success is True
+        assert elapsed < 0.6
+
+    def test_overall_timeout_prevents_infinite_scrape(self, monkeypatch):
+        pipe = ScraperPipeline(cache=MetadataCache(), max_retries=3, overall_timeout=1.0)
+        monkeypatch.setattr(pipe, "is_direct_allowed", lambda svc: True)
+        monkeypatch.setattr(pipe.youtube_scraper, "scrape", lambda *a, **kw: time.sleep(4.0))
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", lambda *a, **kw: time.sleep(4.0))
+
+        t0 = time.monotonic()
+        try:
+            res = pipe.scrape("https://www.youtube.com/watch?v=tout1234567", use_cache=False, timeout=1.0)
+        finally:
+            pipe.close()
+        elapsed = time.monotonic() - t0
+
+        assert res.success is False
+        assert res.error_code == "TIMEOUT"
+        assert elapsed < 1.8
+
+    def test_playlist_url_forces_extract_flat_for_ytdlp(self, monkeypatch):
+        from scraper.models import PlaylistEntry
+
+        captured = {}
+        pipe = ScraperPipeline(cache=MetadataCache(), max_retries=0)
+        monkeypatch.setattr(pipe, "is_direct_allowed", lambda svc: True)
+        monkeypatch.setattr(pipe.youtube_scraper, "scrape", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("no innertube")))
+
+        def fake_extract(url, proxy_url=None, extract_flat=False, cancel_event=None):
+            captured["extract_flat"] = extract_flat
+            return MediaMetadata(
+                id="PL123456789012",
+                title="Playlist",
+                is_playlist=True,
+                entries=[PlaylistEntry(id="vid12345678", title="One", url="https://www.youtube.com/watch?v=vid12345678")],
+            )
+
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", fake_extract)
+        try:
+            res = pipe.scrape("https://www.youtube.com/playlist?list=PL123456789012", use_cache=False)
+        finally:
+            pipe.close()
+
+        assert res.success is True
+        assert captured.get("extract_flat") is True
+
+    def test_ytdlp_fallback_respects_cancel_between_authed_and_anon_passes(self, monkeypatch, tmp_path):
+        import contextlib
+        import yt_dlp
+
+        class FakeCookieMgr:
+            is_ready = True
+
+            @contextlib.contextmanager
+            def netscape_temp_file(self):
+                p = tmp_path / "c.txt"
+                p.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+                yield p
+
+        calls = []
+        cancel_ev = threading.Event()
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=False):
+                calls.append(bool(self.opts.get("cookiefile")))
+                cancel_ev.set()
+                raise yt_dlp.utils.ExtractorError("Sign in to confirm you're not a bot")
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+        fb = YtdlpFallback(cookie_manager=FakeCookieMgr())
+        with pytest.raises(Exception):
+            fb.extract("https://www.youtube.com/watch?v=abc12345678", cancel_event=cancel_ev)
+
+        assert calls == [True]
+
 
 class TestWebBridgeAndWindowArgs:
     def test_parse_ui_args(self):

@@ -549,6 +549,7 @@ class TestProxyManagerCompressionAndBehavior:
         # Mock sing-box running + Clash API selector/pings without spawning real _libbox
         monkeypatch.setattr(type(pm.runner), "is_running", property(lambda self: True))
         monkeypatch.setattr(pm.runner.clash_client, "select_proxy", lambda tag, selector="GLOBAL": True)
+        monkeypatch.setattr(pm, "_check_ytm_next_clean", lambda *a, **kw: True)
 
         ping_map = {
             "CH-Degraded": {"youtube": HEALTH_PROBE_MAX_LATENCY_MS + 300, "youtube_music": HEALTH_PROBE_MAX_LATENCY_MS + 350},
@@ -634,3 +635,123 @@ class TestProxyManagerCompressionAndBehavior:
             rl = pm.probe_node_health("NL-Good")
             assert rl["evicted"] is False
         assert len(pm.nodes) == 1
+
+    def test_ytm_next_clean_probe_and_quarantine_switch(self, isolated_registry: RegistryStore, monkeypatch):
+        import io
+        import urllib.error
+        import urllib.request
+        from network.proxy_manager import check_ytm_next_clean
+
+        # 1. Unit test check_ytm_next_clean HTTP/HTML handling
+        class _Resp:
+            def __init__(self, body: bytes, ctype: str):
+                self._bio = io.BytesIO(body)
+                self.headers = {"Content-Type": ctype}
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        class _Opener:
+            def __init__(self, mode: str):
+                self.mode = mode
+            def open(self, req, timeout=3.5):
+                if self.mode == "ok_json":
+                    return _Resp(b'{"contents":{}}', "application/json; charset=UTF-8")
+                if self.mode == "http_403":
+                    raise urllib.error.HTTPError(
+                        req.full_url, 403, "Forbidden", {"Content-Type": "text/html; charset=UTF-8"},
+                        io.BytesIO(b"<html><h1>We're sorry...</h1></html>"),
+                    )
+                if self.mode == "http_429":
+                    raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b""))
+                if self.mode == "html_200":
+                    return _Resp(b"<html>We're sorry... automated queries</html>", "text/html; charset=UTF-8")
+                if self.mode == "tarpit_timeout":
+                    raise TimeoutError("timed out")
+                raise ConnectionRefusedError("proxy down")
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _Opener("ok_json"))
+        assert check_ytm_next_clean(proxy_url=None) is True
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _Opener("http_403"))
+        assert check_ytm_next_clean(proxy_url=None) is False
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _Opener("http_429"))
+        assert check_ytm_next_clean(proxy_url=None) is False
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _Opener("html_200"))
+        assert check_ytm_next_clean(proxy_url=None) is False
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _Opener("tarpit_timeout"))
+        assert check_ytm_next_clean(proxy_url=None) is False
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _Opener("net_err"))
+        assert check_ytm_next_clean(proxy_url=None) is None
+
+        # 2. Active node passing generate_204 but failing YTM /next -> quarantined & switched immediately
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        dirty = ProxyNode(
+            tag="FR-Dirty", type="hysteria2", server="62.210.124.146", server_port=443,
+            country="FR", actual_country="FR", latency_yt=180, latency_ytm=190,
+            available_services=["youtube", "youtube_music"], is_alive=True,
+        )
+        clean = ProxyNode(
+            tag="NL-Clean", type="vless", server="185.20.10.9", server_port=443,
+            country="NL", actual_country="NL", latency_yt=210, latency_ytm=220,
+            available_services=["youtube", "youtube_music"], is_alive=True,
+        )
+        pm.nodes = [dirty, clean]
+        pm.current_node_tag = "FR-Dirty"
+
+        monkeypatch.setattr(type(pm.runner), "is_running", property(lambda self: True))
+        monkeypatch.setattr(pm.runner.clash_client, "select_proxy", lambda tag, selector="GLOBAL": True)
+        monkeypatch.setattr(
+            pm.runner.clash_client,
+            "ping_services",
+            lambda tag, timeout_ms=1500: {"youtube": 180, "youtube_music": 190},
+        )
+        monkeypatch.setattr(pm, "_check_ytm_next_clean", lambda *a, **kw: False)
+
+        res = pm.probe_node_health("FR-Dirty")
+        assert res["checked"] is True
+        assert res["healthy"] is False
+        assert res["ytm_blocked"] is True
+        assert res["switched_to"] == "NL-Clean"
+        assert pm.current_node_tag == "NL-Clean"
+        assert dirty.pool_status == "quarantine"
+        assert pm._consecutive_global_fails == 0
+
+    def test_sync_drops_ytm_blocked_nodes_when_clean_exist(self, isolated_registry: RegistryStore, monkeypatch):
+        from network import proxy_manager as pm_mod
+
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        raw_nodes = [
+            ProxyNode(tag="FR-Dirty", type="socks5", server="62.210.124.146", server_port=1080, country="FR"),
+            ProxyNode(tag="NL-Clean", type="socks5", server="185.20.10.9", server_port=1080, country="NL"),
+        ]
+        monkeypatch.setattr(pm_mod, "parse_nodes_universal", lambda *a, **kw: list(raw_nodes))
+        monkeypatch.setattr(pm, "restart", lambda worker_count=0: True)
+        monkeypatch.setattr(pm, "stop", lambda: None)
+        monkeypatch.setattr(pm, "get_host_country", lambda force_refresh=False: "RU")
+        monkeypatch.setattr(pm.runner.clash_client, "ping_services", lambda tag, timeout_ms=800: {"youtube": 150, "youtube_music": 160})
+
+        selected_by_worker = {}
+
+        def fake_select(tag, selector="GLOBAL"):
+            selected_by_worker[selector] = tag
+            return True
+
+        monkeypatch.setattr(pm.runner.clash_client, "select_proxy", fake_select)
+        monkeypatch.setattr(pm_mod, "check_outbound_country", lambda proxy_url=None, timeout=4.0: ("FR", "62.210.124.146") if selected_by_worker.get(f"WORKER_{int(proxy_url.rsplit(':', 1)[1]) - (pm.listen_port + DEFAULT_WORKER_PORT_OFFSET)}") == "FR-Dirty" else ("NL", "185.20.10.9"))
+        monkeypatch.setattr(
+            pm,
+            "_check_ytm_next_clean",
+            lambda w_url, timeout=3.5: selected_by_worker.get(f"WORKER_{int(w_url.rsplit(':', 1)[1]) - (pm.listen_port + DEFAULT_WORKER_PORT_OFFSET)}") != "FR-Dirty",
+        )
+
+        res = pm.sync_nodes(source_type="custom", custom_text="socks5://1.1.1.1:1080")
+        assert res["success"] is True
+        assert [n.tag for n in pm.nodes] == ["NL-Clean"]

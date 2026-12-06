@@ -55,6 +55,31 @@ class TestNamedPipeIPC:
 
         assert send_pipe_request(pipe_name, {"cmd": "ECHO"}, timeout_ms=100) is None
 
+    def test_send_pipe_request_read_timeout_does_not_hang(self):
+        pipe_name = _unique_pipe("ipc_timeout")
+
+        def handler(msg):
+            cmd = msg.get("cmd")
+            if cmd == "HANG":
+                time.sleep(2.0)
+                return {"status": "ok"}
+            return {"status": "ok", "echo": msg.get("payload")}
+
+        server = PipeServer(pipe_name=pipe_name, handler=handler, thread_name="TestPipeTimeout")
+        server.start()
+        try:
+            t0 = time.monotonic()
+            res = send_pipe_request(pipe_name, {"cmd": "HANG"}, timeout_ms=250)
+            elapsed = time.monotonic() - t0
+            assert res is None
+            assert elapsed < 0.8
+
+            # Subsequent healthy call on the same server still succeeds
+            ok = send_pipe_request(pipe_name, {"cmd": "ECHO", "payload": "alive"}, timeout_ms=1500)
+            assert ok == {"status": "ok", "echo": "alive"}
+        finally:
+            server.stop()
+
 
 class TestAppDaemonAndRemoteAdapters:
     def test_daemon_rpc_and_adapters_roundtrip(self, isolated_registry: RegistryStore, tmp_path):

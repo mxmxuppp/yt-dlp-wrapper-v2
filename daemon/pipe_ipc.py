@@ -30,7 +30,7 @@ if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
-    _k32 = ctypes.windll.kernel32
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
     PIPE_ACCESS_DUPLEX = 0x00000003
@@ -42,8 +42,20 @@ if sys.platform == "win32":
     GENERIC_READ = 0x80000000
     GENERIC_WRITE = 0x40000000
     OPEN_EXISTING = 3
+    FILE_FLAG_OVERLAPPED = 0x40000000
     ERROR_PIPE_CONNECTED = 535
     ERROR_PIPE_BUSY = 231
+    ERROR_IO_PENDING = 997
+    WAIT_OBJECT_0 = 0x00000000
+
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
 
     _k32.CreateNamedPipeW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
@@ -81,6 +93,23 @@ if sys.platform == "win32":
     _k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
     _k32.FlushFileBuffers.restype = wintypes.BOOL
 
+    _k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    _k32.CreateEventW.restype = wintypes.HANDLE
+
+    _k32.ResetEvent.argtypes = [wintypes.HANDLE]
+    _k32.ResetEvent.restype = wintypes.BOOL
+
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
+
+    _k32.GetOverlappedResult.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL,
+    ]
+    _k32.GetOverlappedResult.restype = wintypes.BOOL
+
+    _k32.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    _k32.CancelIoEx.restype = wintypes.BOOL
+
     _k32.CloseHandle.argtypes = [wintypes.HANDLE]
     _k32.CloseHandle.restype = wintypes.BOOL
 
@@ -111,6 +140,70 @@ def _write_all(handle: Any, data: bytes) -> bool:
     return True
 
 
+def _await_overlapped(handle: Any, ov: Any, h_event: Any, deadline: float, ok: int) -> Optional[int]:
+    transferred = wintypes.DWORD(0)
+    if ok:
+        if not _k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(transferred), False):
+            return None
+        return int(transferred.value)
+
+    err = ctypes.get_last_error()
+    if err != ERROR_IO_PENDING:
+        return None
+
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+        _k32.CancelIoEx(handle, ctypes.byref(ov))
+        _k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(transferred), True)
+        return None
+
+    wait_rc = _k32.WaitForSingleObject(h_event, remaining_ms)
+    if wait_rc != WAIT_OBJECT_0:
+        _k32.CancelIoEx(handle, ctypes.byref(ov))
+        _k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(transferred), True)
+        return None
+
+    if not _k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(transferred), False):
+        return None
+    return int(transferred.value)
+
+
+def _read_exact_overlapped(handle: Any, n: int, deadline: float, h_event: Any) -> Optional[bytes]:
+    buf = bytearray()
+    while len(buf) < n:
+        if time.monotonic() >= deadline:
+            return None
+        chunk_size = min(65536, n - len(buf))
+        cbuf = ctypes.create_string_buffer(chunk_size)
+        _k32.ResetEvent(h_event)
+        ov = _OVERLAPPED()
+        ov.hEvent = h_event
+        ok = _k32.ReadFile(handle, cbuf, chunk_size, None, ctypes.byref(ov))
+        got = _await_overlapped(handle, ov, h_event, deadline, ok)
+        if not got:
+            return None
+        buf.extend(cbuf.raw[:got])
+    return bytes(buf)
+
+
+def _write_all_overlapped(handle: Any, data: bytes, deadline: float, h_event: Any) -> bool:
+    view = memoryview(data)
+    written_total = 0
+    while written_total < len(data):
+        if time.monotonic() >= deadline:
+            return False
+        chunk = bytes(view[written_total:written_total + 65536])
+        _k32.ResetEvent(h_event)
+        ov = _OVERLAPPED()
+        ov.hEvent = h_event
+        ok = _k32.WriteFile(handle, chunk, len(chunk), None, ctypes.byref(ov))
+        put = _await_overlapped(handle, ov, h_event, deadline, ok)
+        if not put:
+            return False
+        written_total += put
+    return True
+
+
 def _read_json_message(handle: Any) -> Optional[Dict[str, Any]]:
     hdr = _read_exact(handle, 4)
     if not hdr:
@@ -119,6 +212,20 @@ def _read_json_message(handle: Any) -> Optional[Dict[str, Any]]:
     if length == 0 or length > MAX_MESSAGE_BYTES:
         return None
     body = _read_exact(handle, length)
+    if not body:
+        return None
+    obj = json.loads(body.decode("utf-8"))
+    return obj if isinstance(obj, dict) else None
+
+
+def _read_json_message_overlapped(handle: Any, deadline: float, h_event: Any) -> Optional[Dict[str, Any]]:
+    hdr = _read_exact_overlapped(handle, 4, deadline, h_event)
+    if not hdr:
+        return None
+    (length,) = struct.unpack(">I", hdr)
+    if length == 0 or length > MAX_MESSAGE_BYTES:
+        return None
+    body = _read_exact_overlapped(handle, length, deadline, h_event)
     if not body:
         return None
     obj = json.loads(body.decode("utf-8"))
@@ -136,16 +243,24 @@ def _write_json_message(handle: Any, payload: Dict[str, Any]) -> bool:
     return ok
 
 
+def _write_json_message_overlapped(handle: Any, payload: Dict[str, Any], deadline: float, h_event: Any) -> bool:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > MAX_MESSAGE_BYTES:
+        raise ValueError(f"IPC message exceeds {MAX_MESSAGE_BYTES} bytes")
+    frame = struct.pack(">I", len(raw)) + raw
+    return _write_all_overlapped(handle, frame, deadline, h_event)
+
+
 def send_pipe_request(
     pipe_name: str,
     payload: Dict[str, Any],
     timeout_ms: int = 2000,
 ) -> Optional[Dict[str, Any]]:
-    """Sends a JSON request over a Windows Named Pipe and returns the JSON response."""
+    """Sends a JSON request over a Windows Named Pipe with end-to-end connect/write/read timeout."""
     if sys.platform != "win32":
         return None
 
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
     handle = INVALID_HANDLE_VALUE
     while True:
         handle = _k32.CreateFileW(
@@ -154,12 +269,12 @@ def send_pipe_request(
             0,
             None,
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_OVERLAPPED,
             None,
         )
         if handle != INVALID_HANDLE_VALUE:
             break
-        err = _k32.GetLastError()
+        err = ctypes.get_last_error()
         remaining = int((deadline - time.monotonic()) * 1000)
         if remaining <= 0:
             return None
@@ -168,15 +283,21 @@ def send_pipe_request(
         else:
             return None
 
+    h_event = _k32.CreateEventW(None, True, False, None)
+    if not h_event:
+        _k32.CloseHandle(handle)
+        return None
+
     try:
-        if not _write_json_message(handle, payload):
+        if not _write_json_message_overlapped(handle, payload, deadline, h_event):
             return None
-        return _read_json_message(handle)
+        return _read_json_message_overlapped(handle, deadline, h_event)
     except Exception as e:
         logger.debug("Pipe request failed (%s): %s", pipe_name, e)
         return None
     finally:
         _k32.CloseHandle(handle)
+        _k32.CloseHandle(h_event)
 
 
 def try_show_existing_ui(
@@ -275,7 +396,7 @@ class PipeServer:
 
             connected = _k32.ConnectNamedPipe(handle, None)
             if not connected:
-                err = _k32.GetLastError()
+                err = ctypes.get_last_error()
                 if err != ERROR_PIPE_CONNECTED:
                     _k32.CloseHandle(handle)
                     continue

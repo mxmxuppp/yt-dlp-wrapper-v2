@@ -378,10 +378,12 @@ class YouTubeScraper:
         playability = data.get("playabilityStatus", {})
         status = playability.get("status", "UNKNOWN").upper()
 
-        # Быстрый фоллбек при bot-check или unplayable (включая YouTube Music):
+        # Быстрый фоллбек при bot-check или unplayable (включая YouTube Music) с жестким бюджетом времени:
+        fallback_deadline = t0 + max(float(timeout) * 1.8, 6.0)
         if status != "OK":
             # 1. Если был вызван не WEB-клиент, пробуем десктопный WEB с куками
-            if client_profile != "WEB":
+            rem = fallback_deadline - time.time()
+            if client_profile != "WEB" and rem >= 0.8:
                 try:
                     web_payload = {
                         "context": {"client": dict(self.WEB_CLIENT)},
@@ -405,7 +407,7 @@ class YouTubeScraper:
                         proxy_url=proxy_url,
                         headers=web_headers,
                         json_data=web_payload,
-                        timeout=timeout,
+                        timeout=min(timeout, rem),
                     )
                     web_status = web_data.get("playabilityStatus", {}).get("status", "").upper()
                     web_sd = web_data.get("streamingData", {})
@@ -421,7 +423,8 @@ class YouTubeScraper:
                     pass
 
             # 2. Быстрый фоллбек на WEB_EMBEDDED при bot-check или unplayable
-            if status != "OK":
+            rem = fallback_deadline - time.time()
+            if status != "OK" and rem >= 0.8:
                 try:
                     emb_payload = {
                         "context": {"client": dict(self.WEB_EMBEDDED_CLIENT)},
@@ -442,7 +445,7 @@ class YouTubeScraper:
                         proxy_url=proxy_url,
                         headers=emb_headers,
                         json_data=emb_payload,
-                        timeout=timeout,
+                        timeout=min(timeout, rem),
                     )
                     emb_status = emb_data.get("playabilityStatus", {}).get("status", "").upper()
                     emb_sd = emb_data.get("streamingData", {})
@@ -458,7 +461,8 @@ class YouTubeScraper:
                     pass
 
             # 3. Быстрый фоллбек на VISIONOS при bot-check или unplayable
-            if status != "OK" and client_profile != "VISIONOS":
+            rem = fallback_deadline - time.time()
+            if status != "OK" and client_profile != "VISIONOS" and rem >= 0.8:
                 try:
                     vis_ctx = dict(self.VISIONOS_CLIENT)
                     v_data = self.get_visitor_data(session=session, proxy_url=proxy_url)
@@ -491,7 +495,7 @@ class YouTubeScraper:
                         proxy_url=proxy_url,
                         headers=vis_headers,
                         json_data=vis_payload,
-                        timeout=timeout,
+                        timeout=min(timeout, rem),
                     )
                     vis_status = vis_data.get("playabilityStatus", {}).get("status", "").upper()
                     if vis_status == "OK" and vis_data.get("streamingData"):
@@ -541,6 +545,9 @@ class YouTubeScraper:
                 or "captcha" in msg_lower
             )
             if is_bot:
+                if client_profile == "VISIONOS":
+                    self._visitor_data = None
+                    self._visitor_data_ts = 0.0
                 raise RateLimitError(f"YouTube требует подтверждение (бот-чек): {full_msg}")
 
             # 4. Общее требование входа в аккаунт (БЕЗ ложного упоминания возраста)

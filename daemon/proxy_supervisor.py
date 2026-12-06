@@ -3,7 +3,7 @@
 daemon/proxy_supervisor.py
 Background supervisor for the single daemon-owned ProxyManager:
 - Gentle background node health pinging (~1 node / 5s) with latency hysteresis
-  (HEALTH_PROBE_MAX_LATENCY_MS = 1200ms) and anti-double-hit protection:
+  (HEALTH_PROBE_MAX_LATENCY_MS = 1500ms) and anti-double-hit protection:
   evicts only persistently dead/broken nodes and smoothly switches away from degraded active nodes.
 - 4-hour periodic full subscription sync when 0 active downloads & >= 15 min idle
   (plus low-pool resync when healthy nodes drop below MIN_HEALTHY_POOL_RESYNC).
@@ -134,9 +134,18 @@ class ProxySupervisor:
         res = self.pm.probe_node_health(tag, max_latency_ms=self.max_latency_ms)
         if res.get("switched_to") or res.get("evicted"):
             logger.info(
-                "Фоновый пинг %s: healthy=%s yt=%s ytm=%s evicted=%s switched=%s",
-                tag, res.get("healthy"), res.get("yt"), res.get("ytm"), res.get("evicted"), res.get("switched_to"),
+                "Фоновый пинг %s: healthy=%s yt=%s ytm=%s ytm_blocked=%s evicted=%s switched=%s",
+                tag,
+                res.get("healthy"),
+                res.get("yt"),
+                res.get("ytm"),
+                res.get("ytm_blocked"),
+                res.get("evicted"),
+                res.get("switched_to"),
             )
+            if res.get("switched_to"):
+                # Verify the newly switched active node promptly on the next probe cycle
+                self._probes_since_current = CURRENT_NODE_RECHECK_EVERY
             if callable(self.on_status_change):
                 try:
                     self.on_status_change()
