@@ -354,6 +354,7 @@ _INSTALL_EXCLUDE_TOP = {
     "dist",
     "build",
     "tests",
+    "launcher",
     "build_portable.py",
     "pytest.ini",
     "conftest.py",
@@ -367,6 +368,15 @@ _INSTALL_EXCLUDE_TOP = {
 }
 
 _INSTALL_EXCLUDE_NAMES = {"__pycache__", ".pytest_cache", ".DS_Store", "Thumbs.db"}
+
+_DOTNET_REMOTE_SOURCES_CONFIG = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<configuration>\n"
+    "  <runtime>\n"
+    '    <loadFromRemoteSources enabled="true"/>\n'
+    "  </runtime>\n"
+    "</configuration>\n"
+)
 
 
 def _install_ignore_copy(_dir: str, names: list[str]) -> set[str]:
@@ -401,8 +411,8 @@ def install_to_local_appdata(
 ) -> Dict[str, Any]:
     """
     Installs yt-dlp-wrapper into %LOCALAPPDATA%\\yt-dlp-wrapper\\app (including embedded runtime/
-    when present), writes yt-dlp-wrapper.vbs, and updates Windows shortcuts/registry entries
-    to point at the installed location.
+    and yt-dlp-wrapper.exe when present), ensures .NET loadFromRemoteSources configs exist,
+    and updates Windows shortcuts/registry entries to point at the installed location.
     """
     src = (Path(source_dir) if source_dir is not None else get_project_root()).resolve()
     dst = (Path(install_dir) if install_dir is not None else get_local_install_dir()).resolve()
@@ -439,21 +449,26 @@ def install_to_local_appdata(
                 shutil.copy2(item, target_item)
 
         # If installing from a dev checkout without root runtime/, reuse built dist runtime/ if available
+        dist_stage = src / "dist" / "yt-dlp-wrapper-v2"
         if not (stage / "runtime" / "pythonw.exe").is_file():
-            dist_runtime = src / "dist" / "yt-dlp-wrapper-v2" / "runtime"
+            dist_runtime = dist_stage / "runtime"
             if (dist_runtime / "pythonw.exe").is_file():
                 shutil.copytree(dist_runtime, stage / "runtime", ignore=_install_ignore_copy)
 
+        if not (stage / "yt-dlp-wrapper.exe").is_file():
+            dist_launcher = dist_stage / "yt-dlp-wrapper.exe"
+            if dist_launcher.is_file():
+                shutil.copy2(dist_launcher, stage / "yt-dlp-wrapper.exe")
+
+        # Never leave legacy .vbs launcher behind
+        (stage / "yt-dlp-wrapper.vbs").unlink(missing_ok=True)
+
         has_runtime = (stage / "runtime" / "pythonw.exe").is_file()
         if has_runtime:
-            vbs = (
-                'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
-                'Set sh = CreateObject("WScript.Shell")\r\n'
-                'dir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n'
-                'sh.CurrentDirectory = dir\r\n'
-                'sh.Run """" & dir & "\\runtime\\pythonw.exe"" """ & dir & "\\main.py""", 0, False\r\n'
-            )
-            (stage / "yt-dlp-wrapper.vbs").write_text(vbs, encoding="utf-8")
+            for exe_name in ("pythonw.exe", "python.exe"):
+                cfg_path = stage / "runtime" / f"{exe_name}.config"
+                if not cfg_path.is_file():
+                    cfg_path.write_text(_DOTNET_REMOTE_SOURCES_CONFIG, encoding="utf-8")
 
         if dst.exists():
             try:

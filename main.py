@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import sys
 import logging
+import traceback
 from pathlib import Path
 
 # 0. Instant isolated FFmpeg worker intercept BEFORE any heavy imports
@@ -93,6 +94,7 @@ if sys.platform == "win32":
                 sys.exit(0)
 
 # Safe stdout/stderr streams under pythonw.exe
+_HAS_CONSOLE = sys.stderr is not None
 if sys.stdout is None:
     class _NullStream:
         def write(self, *a, **k): pass
@@ -102,7 +104,13 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = sys.stdout
 
-from core.paths import init_secure_temp_env, get_app_tmp_dir, ensure_local_ytdlp_in_path
+from core.paths import (
+    init_secure_temp_env,
+    get_app_tmp_dir,
+    ensure_local_ytdlp_in_path,
+    unblock_motw_files,
+    report_fatal_error,
+)
 init_secure_temp_env()
 
 
@@ -210,6 +218,9 @@ def _handle_integration_cli(args: list[str]) -> bool:
 
 def main() -> None:
     _configure_logging()
+    unblocked = unblock_motw_files(_PROJECT_ROOT)
+    if unblocked:
+        logging.getLogger("main").info("Снята метка Zone.Identifier с %d файлов", unblocked)
     args = sys.argv[1:]
 
     if "--version" in args:
@@ -273,4 +284,15 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        pass
+    except BaseException as _fatal_exc:
+        _is_silent = (not _HAS_CONSOLE) or sys.executable.lower().endswith("pythonw.exe")
+        if not _is_silent:
+            traceback.print_exc()
+        report_fatal_error(_fatal_exc, sys.argv[1:], show_dialog=_is_silent)
+        raise SystemExit(1)

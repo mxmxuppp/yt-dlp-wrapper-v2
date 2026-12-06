@@ -10,6 +10,8 @@ import json
 import os
 import sys
 import tempfile
+import traceback
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -131,3 +133,99 @@ def init_secure_temp_env() -> None:
     os.environ["TEMP"] = app_tmp
     os.environ["TMP"] = app_tmp
     tempfile.tempdir = app_tmp
+
+
+def unblock_motw_files(root: Path) -> int:
+    """
+    Removes Windows Mark of the Web (Zone.Identifier ADS) from extracted portable files
+    so .NET Framework (pythonnet / pywebview WebView2) never fails with 0x80131515.
+    Fast-exits in <1ms when no sentinel files carry Zone.Identifier.
+    """
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+        k32.GetFileAttributesW.restype = wintypes.DWORD
+        k32.DeleteFileW.argtypes = [wintypes.LPCWSTR]
+        k32.DeleteFileW.restype = wintypes.BOOL
+        invalid_attrs = 0xFFFFFFFF
+
+        base = Path(root).resolve()
+        sentinels = (
+            base / "main.py",
+            base / "yt-dlp-wrapper.exe",
+            base / "runtime" / "pythonw.exe",
+            base / "runtime" / "Lib" / "site-packages" / "pythonnet" / "runtime" / "Python.Runtime.dll",
+            base / "runtime" / "Lib" / "site-packages" / "webview" / "lib" / "Microsoft.Web.WebView2.Core.dll",
+        )
+        has_motw = any(
+            k32.GetFileAttributesW(f"{p}:Zone.Identifier") != invalid_attrs
+            for p in sentinels
+            if p.is_file()
+        )
+        if not has_motw:
+            return 0
+
+        skip_dirs = {".git", "__pycache__", ".pytest_cache"}
+        removed = 0
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            for name in filenames:
+                ads_path = os.path.join(dirpath, name) + ":Zone.Identifier"
+                if k32.DeleteFileW(ads_path):
+                    removed += 1
+        return removed
+    except Exception:
+        return 0
+
+
+def report_fatal_error(exc: BaseException, args: list[str], *, show_dialog: bool = True) -> Path:
+    """Writes unhandled startup/runtime traceback to daemon.log and shows MessageBoxW on silent UI launches."""
+    tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    try:
+        log_path = get_app_tmp_dir() / "daemon.log"
+    except Exception:
+        log_path = get_project_root() / "crash.log"
+
+    try:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"\n{ts} [CRITICAL] Unhandled fatal error (args={args!r}):\n{tb_text}\n")
+    except Exception:
+        pass
+
+    is_bg = "--daemon" in args or "--autostart" in args or "--ffmpeg-worker" in args
+    if show_dialog and not is_bg and sys.platform == "win32":
+        hint = ""
+        low = tb_text.lower()
+        if "0x80131515" in low or "loadfromremotesources" in low or "notsupportedexception" in low:
+            hint = (
+                "\n\nПричина: Windows заблокировала DLL из интернета (Mark of the Web).\n"
+                "Открой PowerShell в папке программы и выполни:\n"
+                "Get-ChildItem -Recurse | Unblock-File"
+            )
+        elif "webview2" in low or "edgewebview" in low:
+            hint = (
+                "\n\nПричина: в системе отсутствует или повреждён Microsoft Edge WebView2 Runtime.\n"
+                "Установи Evergreen WebView2 Runtime с сайта Microsoft."
+            )
+
+        summary = f"{type(exc).__name__}: {exc}".strip()
+        if len(summary) > 500:
+            summary = summary[:497] + "..."
+        msg = (
+            f"Не удалось запустить yt-dlp-wrapper.\n\n"
+            f"{summary}{hint}\n\n"
+            f"Подробный лог:\n{log_path}"
+        )
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, msg, "yt-dlp-wrapper — ошибка запуска", 0x10)
+        except Exception:
+            pass
+
+    return log_path

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import urllib.request
@@ -47,7 +49,9 @@ EXCLUDE_TOP = {
     "__pycache__",
     "dist",
     "tests",
+    "launcher",
     "build_portable.py",
+    "conftest.py",
     "pytest.ini",
     "config.json",
     "coo.json",
@@ -59,6 +63,15 @@ EXCLUDE_TOP = {
 }
 
 EXCLUDE_NAMES = {"__pycache__", ".pytest_cache", ".DS_Store", "Thumbs.db"}
+
+DOTNET_REMOTE_SOURCES_CONFIG = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<configuration>\n"
+    "  <runtime>\n"
+    '    <loadFromRemoteSources enabled="true"/>\n'
+    "  </runtime>\n"
+    "</configuration>\n"
+)
 
 
 def _ignore_copy(_dir: str, names: list[str]) -> set[str]:
@@ -73,9 +86,9 @@ def download_embed_python() -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = CACHE_DIR / EMBED_ZIP_NAME
     if cached.is_file() and cached.stat().st_size > 1_000_000:
-        print(f"[1/5] Using cached {cached.name}")
+        print(f"[1/6] Using cached {cached.name}")
         return cached
-    print(f"[1/5] Downloading {EMBED_URL} ...")
+    print(f"[1/6] Downloading {EMBED_URL} ...")
     tmp = cached.with_suffix(".part")
     urllib.request.urlretrieve(EMBED_URL, tmp)
     tmp.replace(cached)
@@ -101,14 +114,14 @@ def install_runtime(embed_zip: Path) -> Path:
     runtime_dir = STAGE_DIR / "runtime"
     runtime_dir.mkdir(parents=True, exist_ok=True)
 
-    print("[2/5] Extracting embedded Python 3.14 runtime ...")
+    print("[2/6] Extracting embedded Python 3.14 runtime ...")
     with zipfile.ZipFile(embed_zip, "r") as zf:
         zf.extractall(runtime_dir)
 
     site_packages = runtime_dir / "Lib" / "site-packages"
     site_packages.mkdir(parents=True, exist_ok=True)
 
-    print("[3/5] Installing Python dependencies into runtime/Lib/site-packages ...")
+    print("[3/6] Installing Python dependencies into runtime/Lib/site-packages ...")
     cmd = [
         sys.executable,
         "-m",
@@ -157,11 +170,128 @@ def install_runtime(embed_zip: Path) -> Path:
         "",
     ])
     pth_file.write_text(pth_content, encoding="utf-8")
+
+    # Allow .NET Framework (pythonnet / pywebview WebView2) to load DLLs even if
+    # Windows Explorer preserved Mark of the Web (Zone.Identifier) during unzip.
+    for exe_name in ("pythonw.exe", "python.exe"):
+        (runtime_dir / f"{exe_name}.config").write_text(
+            DOTNET_REMOTE_SOURCES_CONFIG,
+            encoding="utf-8",
+        )
+
     return runtime_dir
 
 
+def _parse_version_triplet(ver: str) -> tuple[int, int, int]:
+    nums = [int(x) for x in re.findall(r"\d+", ver or "")]
+    while len(nums) < 3:
+        nums.append(0)
+    return nums[0], nums[1], nums[2]
+
+
+def _read_pe_imports(pe_path: Path) -> list[str]:
+    data = pe_path.read_bytes()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise RuntimeError(f"Invalid PE header: {pe_path}")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise RuntimeError(f"Missing PE signature: {pe_path}")
+    num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    dd_off = opt_off + (112 if magic == 0x20B else 96)
+    imp_rva, _imp_sz = struct.unpack_from("<II", data, dd_off + 8)
+    if not imp_rva:
+        return []
+    sec_off = opt_off + opt_sz
+    secs = []
+    for i in range(num_sec):
+        s = sec_off + i * 40
+        vsz, vrva, rsz, rptr = struct.unpack_from("<IIII", data, s + 8)
+        secs.append((vrva, max(vsz, rsz), rptr))
+
+    def _rva2off(rva: int) -> int | None:
+        for vrva, sz, rptr in secs:
+            if vrva <= rva < vrva + sz:
+                return rptr + (rva - vrva)
+        return None
+
+    off = _rva2off(imp_rva)
+    if off is None:
+        return []
+    dlls: list[str] = []
+    while off + 20 <= len(data):
+        orig, _ts, _fwd, name_rva, ft = struct.unpack_from("<IIIII", data, off)
+        if not name_rva and not orig and not ft:
+            break
+        noff = _rva2off(name_rva)
+        if noff is not None:
+            end = data.index(b"\x00", noff)
+            dlls.append(data[noff:end].decode("ascii", errors="replace").lower())
+        off += 20
+    return dlls
+
+
+def build_native_launcher(stage_dir: Path) -> Path:
+    launcher_dir = PROJECT_ROOT / "launcher"
+    src_c = launcher_dir / "launcher.c"
+    src_rc = launcher_dir / "launcher.rc"
+    if not src_c.is_file() or not src_rc.is_file():
+        raise RuntimeError(f"Launcher sources missing in {launcher_dir}")
+
+    windres = shutil.which("windres")
+    gcc = shutil.which("gcc")
+    if not windres or not gcc:
+        raise RuntimeError(
+            "Both 'gcc' and 'windres' (LLVM-MinGW / MinGW-w64) are required to build yt-dlp-wrapper.exe"
+        )
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    res_obj = CACHE_DIR / "launcher.res"
+    out_exe = stage_dir / "yt-dlp-wrapper.exe"
+    major, minor, patch = _parse_version_triplet(APP_VERSION)
+
+    print(f"[4/6] Compiling native launcher {out_exe.name} (v{APP_VERSION}) ...")
+    rc_cmd = [
+        windres,
+        "-I",
+        str(launcher_dir),
+        f"-DAPP_VER_MAJOR={major}",
+        f"-DAPP_VER_MINOR={minor}",
+        f"-DAPP_VER_PATCH={patch}",
+        str(src_rc),
+        "-O",
+        "coff",
+        "-o",
+        str(res_obj),
+    ]
+    res = subprocess.run(rc_cmd, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"windres failed with exit code {res.returncode}")
+
+    cc_cmd = [
+        gcc,
+        "-mwindows",
+        "-municode",
+        "-O2",
+        "-s",
+        "-Wall",
+        "-Wextra",
+        str(src_c),
+        str(res_obj),
+        "-o",
+        str(out_exe),
+    ]
+    res = subprocess.run(cc_cmd, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"gcc failed with exit code {res.returncode}")
+
+    return out_exe
+
+
 def copy_project_files() -> None:
-    print("[4/5] Copying yt-dlp-wrapper v2 files ...")
+    print("[4/6] Copying yt-dlp-wrapper v2 files ...")
     for item in PROJECT_ROOT.iterdir():
         if item.name in EXCLUDE_TOP:
             continue
@@ -171,30 +301,71 @@ def copy_project_files() -> None:
         elif item.is_file():
             shutil.copy2(item, dst)
 
-    # Zero-console double-click launcher
-    vbs = (
-        'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
-        'Set sh = CreateObject("WScript.Shell")\r\n'
-        'dir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n'
-        'sh.CurrentDirectory = dir\r\n'
-        'sh.Run """" & dir & "\\runtime\\pythonw.exe"" """ & dir & "\\main.py""", 0, False\r\n'
-    )
-    (STAGE_DIR / "yt-dlp-wrapper.vbs").write_text(vbs, encoding="utf-8")
+    build_native_launcher(STAGE_DIR)
 
     readme = (
         "yt-dlp-wrapper v2 (Portable)\r\n"
         "============================\r\n\r\n"
         "Ничего устанавливать не нужно (Python 3.14 и все библиотеки уже внутри).\r\n\r\n"
-        "1. Распакуй папку в постоянное место (например, C:\\Tools\\yt-dlp-wrapper-v2).\r\n"
-        "2. Запусти yt-dlp-wrapper.vbs.\r\n"
-        "3. Внутри открой Настройки -> [5] Интеграция с Windows и включи\r\n"
-        "   Автозагрузку / Меню Пуск / Контекстное меню (по желанию).\r\n"
+        "1. Распакуй весь архив в постоянную папку (например, C:\\Tools\\yt-dlp-wrapper-v2).\r\n"
+        "2. Запусти yt-dlp-wrapper.exe.\r\n"
+        "   Если Windows SmartScreen покажет предупреждение при первом запуске:\r\n"
+        "   нажми «Подробнее» -> «Выполнить в любом случае».\r\n"
+        "3. Внутри открой Настройки -> Интеграция с Windows и при желании установи\r\n"
+        "   в LocalAppData / включи Автозагрузку / Меню Пуск / Контекстное меню.\r\n"
     )
     (STAGE_DIR / "README.txt").write_text(readme, encoding="utf-8")
 
 
+def verify_stage(stage_dir: Path) -> None:
+    print("[5/6] Verifying portable bundle integrity ...")
+    required = [
+        stage_dir / "yt-dlp-wrapper.exe",
+        stage_dir / "main.py",
+        stage_dir / "core" / "version.py",
+        stage_dir / "runtime" / "pythonw.exe",
+        stage_dir / "runtime" / "python.exe",
+        stage_dir / "runtime" / "pythonw.exe.config",
+        stage_dir / "runtime" / "python.exe.config",
+    ]
+    for path in required:
+        if not path.is_file():
+            raise RuntimeError(f"Build verification failed: missing {path.relative_to(stage_dir)}")
+
+    if (stage_dir / "yt-dlp-wrapper.vbs").exists():
+        raise RuntimeError("Build verification failed: legacy yt-dlp-wrapper.vbs must not be packaged")
+
+    exe_imports = _read_pe_imports(stage_dir / "yt-dlp-wrapper.exe")
+    allowed_exact = {"kernel32.dll", "user32.dll", "msvcrt.dll", "ucrtbase.dll"}
+    bad_imports = [
+        dll for dll in exe_imports
+        if dll not in allowed_exact and not dll.startswith("api-ms-win-crt-")
+    ]
+    if bad_imports:
+        raise RuntimeError(f"Launcher links unexpected non-system DLLs: {bad_imports}")
+
+    py_exe = stage_dir / "runtime" / "python.exe"
+    probe = subprocess.run(
+        [
+            str(py_exe),
+            "-c",
+            "import webview, webview.platforms.winforms, core.version; print(core.version.APP_VERSION)",
+        ],
+        cwd=str(stage_dir),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if probe.returncode != 0 or probe.stdout.strip() != APP_VERSION:
+        raise RuntimeError(
+            f"Embedded runtime smoke test failed (rc={probe.returncode}):\n"
+            f"stdout={probe.stdout!r}\nstderr={probe.stderr!r}"
+        )
+    print(f"      OK (launcher imports: {len(exe_imports)} system DLLs, runtime v{probe.stdout.strip()})")
+
+
 def pack_zip() -> Path:
-    print(f"[5/5] Creating {ZIP_PATH.name} (v{APP_VERSION}) ...")
+    print(f"[6/6] Creating {ZIP_PATH.name} (v{APP_VERSION}) ...")
     if ZIP_PATH.exists():
         ZIP_PATH.unlink()
     with zipfile.ZipFile(ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
@@ -216,9 +387,66 @@ def pack_zip() -> Path:
     return ZIP_PATH
 
 
-def publish_github_release() -> None:
+def publish_github_release(*, replace_existing: bool = False) -> None:
+    if not shutil.which("gh"):
+        raise RuntimeError("GitHub CLI ('gh') not found in PATH")
+
     tag = f"v{APP_VERSION}"
     repo = f"{GITHUB_OWNER}/{GITHUB_REPO}"
+
+    st = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if st.returncode == 0 and st.stdout.strip():
+        raise RuntimeError(
+            "Working tree has uncommitted changes. Commit and push first before publishing a release."
+        )
+
+    ahead = subprocess.run(
+        ["git", "rev-list", "@{u}..HEAD", "--count"],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ahead.returncode == 0 and ahead.stdout.strip().isdigit() and int(ahead.stdout.strip()) > 0:
+        raise RuntimeError(
+            f"Local branch is ahead of origin by {ahead.stdout.strip()} commit(s). Run 'git push' before publishing."
+        )
+
+    view = subprocess.run(
+        ["gh", "release", "view", tag, "--repo", repo],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if view.returncode == 0:
+        if not replace_existing:
+            raise RuntimeError(
+                f"Release {tag} already exists on {repo}. Bump APP_VERSION in core/version.py "
+                f"or pass --replace-release to overwrite assets."
+            )
+        print(f"[Release] Replacing assets on existing release {tag} ({repo}) ...")
+        cmd = [
+            "gh",
+            "release",
+            "upload",
+            tag,
+            str(ZIP_PATH),
+            str(SHA256_PATH),
+            "--repo",
+            repo,
+            "--clobber",
+        ]
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"gh release upload failed with exit code {res.returncode}")
+        return
+
     print(f"[Release] Publishing {tag} to {repo} ...")
     cmd = [
         "gh",
@@ -243,9 +471,11 @@ def main() -> int:
     prepare_stage()
     install_runtime(embed_zip)
     copy_project_files()
+    verify_stage(STAGE_DIR)
     pack_zip()
-    if "--release" in sys.argv[1:]:
-        publish_github_release()
+    cli_args = set(sys.argv[1:])
+    if "--release" in cli_args or "--replace-release" in cli_args:
+        publish_github_release(replace_existing="--replace-release" in cli_args)
     return 0
 
 

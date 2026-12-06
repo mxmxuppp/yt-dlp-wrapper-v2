@@ -324,6 +324,8 @@ class TestAppUpdater:
         (src / "tests").mkdir(parents=True)
         (src / "dist").mkdir(parents=True)
         (src / "main.py").write_text("print('hi')\n", encoding="utf-8")
+        (src / "yt-dlp-wrapper.exe").write_bytes(b"MZ-launcher")
+        (src / "yt-dlp-wrapper.vbs").write_text("legacy", encoding="utf-8")
         (src / "core" / "version.py").write_text('APP_VERSION = "2.0.0"\n', encoding="utf-8")
         (src / "runtime" / "pythonw.exe").write_bytes(b"MZ-fake")
         (src / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
@@ -337,8 +339,13 @@ class TestAppUpdater:
         assert res["already_installed"] is False
         assert res["has_runtime"] is True
         assert (dst / "main.py").is_file()
+        assert (dst / "yt-dlp-wrapper.exe").is_file()
+        assert not (dst / "yt-dlp-wrapper.vbs").exists()
         assert (dst / "runtime" / "pythonw.exe").is_file()
-        assert (dst / "yt-dlp-wrapper.vbs").is_file()
+        for cfg_name in ("pythonw.exe.config", "python.exe.config"):
+            cfg = dst / "runtime" / cfg_name
+            assert cfg.is_file()
+            assert "loadFromRemoteSources" in cfg.read_text(encoding="utf-8")
         assert not (dst / ".git").exists()
         assert not (dst / "tests").exists()
         assert not (dst / "dist").exists()
@@ -354,4 +361,47 @@ class TestAppUpdater:
         assert (dst / "main.py").is_file()
         assert not (appdata / "tmp").exists()
         assert stats["removed"] >= 1
+
+    def test_unblock_motw_files_strips_zone_identifier(self, tmp_path):
+        import os
+        import sys
+
+        if sys.platform != "win32":
+            pytest.skip("Windows-only NTFS Zone.Identifier test")
+
+        from core import paths as core_paths
+
+        root = tmp_path / "portable_motw"
+        dll_dir = root / "runtime" / "Lib" / "site-packages" / "webview" / "lib"
+        dll_dir.mkdir(parents=True)
+        main_py = root / "main.py"
+        dll_file = dll_dir / "Microsoft.Web.WebView2.Core.dll"
+        main_py.write_text("pass\n", encoding="utf-8")
+        dll_file.write_bytes(b"MZ-dll")
+
+        for f in (main_py, dll_file):
+            with open(f"{f}:Zone.Identifier", "w", encoding="utf-8") as ads:
+                ads.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+
+        assert os.path.exists(f"{dll_file}:Zone.Identifier")
+        removed = core_paths.unblock_motw_files(root)
+        assert removed >= 2
+        assert not os.path.exists(f"{main_py}:Zone.Identifier")
+        assert not os.path.exists(f"{dll_file}:Zone.Identifier")
+        # Subsequent call fast-exits with 0
+        assert core_paths.unblock_motw_files(root) == 0
+
+    def test_report_fatal_error_writes_traceback_to_log(self, tmp_path, monkeypatch):
+        from core import paths as core_paths
+
+        monkeypatch.setattr(core_paths, "get_app_tmp_dir", lambda: tmp_path)
+        try:
+            raise RuntimeError("synthetic startup failure")
+        except RuntimeError as exc:
+            log_path = core_paths.report_fatal_error(exc, ["--settings"], show_dialog=False)
+
+        assert log_path == tmp_path / "daemon.log"
+        content = log_path.read_text(encoding="utf-8")
+        assert "Unhandled fatal error" in content
+        assert "RuntimeError: synthetic startup failure" in content
 

@@ -1,0 +1,46 @@
+#include <winver.h>
+
+#ifndef APP_VER_MAJOR
+#define APP_VER_MAJOR 2
+#endif
+#ifndef APP_VER_MINOR
+#define APP_VER_MINOR 0
+#endif
+#ifndef APP_VER_PATCH
+#define APP_VER_PATCH 0
+#endif
+
+#define _YTDLP_STR2(x) #x
+#define _YTDLP_STR(x) _YTDLP_STR2(x)
+#define APP_VER_STR _YTDLP_STR(APP_VER_MAJOR) "." _YTDLP_STR(APP_VER_MINOR) "." _YTDLP_STR(APP_VER_PATCH)
+
+1 ICON "../ico/icon.ico"
+1 24 "launcher.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     APP_VER_MAJOR,APP_VER_MINOR,APP_VER_PATCH,0
+PRODUCTVERSION  APP_VER_MAJOR,APP_VER_MINOR,APP_VER_PATCH,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "yt-dlp-wrapper\0"
+            VALUE "FileDescription",  "yt-dlp-wrapper (YouTube & YouTube Music)\0"
+            VALUE "FileVersion",      APP_VER_STR "\0"
+            VALUE "InternalName",     "yt-dlp-wrapper\0"
+            VALUE "OriginalFilename", "yt-dlp-wrapper.exe\0"
+            VALUE "ProductName",      "yt-dlp-wrapper\0"
+            VALUE "ProductVersion",   APP_VER_STR "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
