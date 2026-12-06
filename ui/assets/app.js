@@ -223,7 +223,6 @@
     ytdlpStatusChecked: document.getElementById('ytdlp-status-checked'),
     ytdlpRestartNote: document.getElementById('ytdlp-restart-note'),
     ytdlpUpdateIndicator: document.getElementById('ytdlp-update-indicator'),
-    btnYtdlpAuto: document.getElementById('btn-ytdlp-auto'),
     valYtdlpUpdateAction: document.getElementById('val-ytdlp-update-action'),
     rowYtdlpRollback: document.getElementById('row-ytdlp-rollback'),
     valYtdlpBundled: document.getElementById('val-ytdlp-bundled'),
@@ -2361,7 +2360,6 @@
       el.ytdlpStatusLatest.className = 'dim-text';
     }
     el.ytdlpStatusChecked.textContent = s.last_checked_at || 'Не проверялась';
-    updateToggleBtn(el.btnYtdlpAuto, s.auto_update !== false);
 
     if (el.ytdlpRestartNote) {
       el.ytdlpRestartNote.classList.toggle('hidden', !s.restart_required);
@@ -2387,12 +2385,6 @@
     scheduleWindowHeightSync(false);
   }
 
-  const rowYtdlpAuto = document.getElementById('row-ytdlp-auto');
-  if (rowYtdlpAuto) {
-    rowYtdlpAuto.addEventListener('click', async () => {
-      renderYtdlpUI(await window.pywebview.api.toggle_ytdlp_auto_update());
-    });
-  }
   const rowYtdlpCheck = document.getElementById('row-ytdlp-check');
   if (rowYtdlpCheck) {
     rowYtdlpCheck.addEventListener('click', async () => {
@@ -2942,10 +2934,9 @@
     } else if (active === el.screenSettingsUpdates) {
       if (k === '1') document.getElementById('row-appupd-check').click();
       else if (k === '2') document.getElementById('row-appupd-update').click();
-      else if (k === '3') document.getElementById('row-ytdlp-auto').click();
-      else if (k === '4') document.getElementById('row-ytdlp-check').click();
-      else if (k === '5') document.getElementById('row-ytdlp-update').click();
-      else if (k === '6' && el.rowYtdlpRollback && !el.rowYtdlpRollback.classList.contains('hidden')) {
+      else if (k === '3') document.getElementById('row-ytdlp-check').click();
+      else if (k === '4') document.getElementById('row-ytdlp-update').click();
+      else if (k === '5' && el.rowYtdlpRollback && !el.rowYtdlpRollback.classList.contains('hidden')) {
         el.rowYtdlpRollback.click();
       }
     }
