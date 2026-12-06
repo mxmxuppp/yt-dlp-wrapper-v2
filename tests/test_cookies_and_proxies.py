@@ -1,0 +1,454 @@
+# -*- coding: utf-8 -*-
+"""Tests for Registry-backed CookieManager, CookHook YouTube-only filter, and compressed ProxyManager."""
+
+from __future__ import annotations
+
+import os
+import json
+import time
+import winreg
+import pytest
+
+from core.registry_store import RegistryStore
+from auth.cookie_manager import CookieManager, CookieStatus
+from auth.cookhook import convert_to_netscape, ALLOWED_DOMAINS
+from network.models import ProxyNode, ProxyStatus, is_cloudflare_or_anycast
+from network.proxy_manager import ProxyManager, clean_custom_proxies_text
+from network.singbox_config import (
+    generate_singbox_config,
+    is_valid_shared_port,
+    DEFAULT_LISTEN_PORT,
+    DEFAULT_SHARED_PORT,
+    DEFAULT_CLASH_API_PORT,
+    DEFAULT_WORKER_PORT_OFFSET,
+)
+from network.singbox_runner import is_port_in_use
+
+
+def _make_sample_netscape(future_ts: int) -> str:
+    return "\n".join([
+        "# Netscape HTTP Cookie File",
+        f".youtube.com\tTRUE\t/\tTRUE\t{future_ts}\tSAPISID\ttest_sapisid_value_123",
+        f".youtube.com\tTRUE\t/\tTRUE\t{future_ts}\tSID\ttest_sid_value",
+        f".youtube.com\tTRUE\t/\tTRUE\t{future_ts}\tLOGIN_INFO\ttest_login_info",
+        f".youtube.com\tTRUE\t/\tTRUE\t{future_ts}\t__Secure-1PAPISID\ttest_1papisid",
+        f".youtube.com\tTRUE\t/\tTRUE\t{future_ts}\tVISITOR_INFO1_LIVE\ttest_visitor",
+    ]) + "\n"
+
+
+class TestCookieManager:
+    def test_empty_registry_is_none(self, isolated_registry: RegistryStore):
+        cm = CookieManager(store=isolated_registry)
+        assert cm.status == CookieStatus.NONE
+        assert cm.is_ready is False
+        assert cm.total_count == 0
+
+    def test_save_reload_auth_headers_and_ephemeral_temp_file(self, isolated_registry: RegistryStore):
+        future = int(time.time()) + 30 * 86400
+        netscape = _make_sample_netscape(future)
+
+        cm = CookieManager(store=isolated_registry)
+        cm.save_netscape_cookies(netscape, browser="Chrome", browser_path=r"C:\Chrome\Default")
+
+        assert cm.status == CookieStatus.FRESH
+        assert cm.is_ready is True
+        assert cm.total_count == 5
+
+        # Reload from Registry in a fresh CookieManager instance
+        cm2 = CookieManager(store=isolated_registry)
+        assert cm2.status == CookieStatus.FRESH
+        assert cm2.total_count == 5
+
+        headers = cm2.get_youtube_auth_headers()
+        assert headers is not None
+        assert "SAPISIDHASH" in headers["Authorization"]
+        assert "SAPISID=test_sapisid_value_123" in headers["Cookie"]
+
+        # Ephemeral temp file must exist ONLY inside context manager and be deleted after
+        captured_path = None
+        with cm2.netscape_temp_file() as path:
+            assert path is not None
+            captured_path = path
+            assert os.path.isfile(path)
+            with open(path, "r", encoding="utf-8") as f:
+                assert "SAPISID" in f.read()
+        assert captured_path is not None
+        assert not os.path.exists(captured_path)
+
+    def test_cookhook_excludes_instagram_strictly(self):
+        assert not any("instagram" in d for d in ALLOWED_DOMAINS)
+        future = int(time.time()) + 86400
+        raw_cookies = [
+            {"domain": ".youtube.com", "path": "/", "secure": True, "expires": future, "name": "SAPISID", "value": "ok"},
+            {"domain": ".google.com", "path": "/", "secure": True, "expires": future, "name": "SID", "value": "ok2"},
+            {"domain": ".instagram.com", "path": "/", "secure": True, "expires": future, "name": "sessionid", "value": "nope"},
+            {"domain": ".facebook.com", "path": "/", "secure": True, "expires": future, "name": "c_user", "value": "nope2"},
+        ]
+        netscape, count = convert_to_netscape(raw_cookies)
+        assert count == 2
+        assert ".youtube.com" in netscape
+        assert ".google.com" in netscape
+        assert "instagram" not in netscape.lower()
+        assert "facebook" not in netscape.lower()
+
+    def test_cdp_arg_builder_places_flags_before_single_argument_and_strips_cleanly(self):
+        from pathlib import Path
+        from auth.cookhook import _build_patched_args, _strip_cdp_flags, _parse_cdp_flags, _split_reg_command
+
+        exe, orig_args = _split_reg_command(
+            r'"C:\Users\User\AppData\Local\imput\Helium\Application\chrome.exe" --single-argument %1'
+        )
+        assert exe.endswith("chrome.exe")
+        assert orig_args == "--single-argument %1"
+
+        ud = Path(r"C:\Users\User\AppData\Local\imput\Helium\User Data Real")
+        patched = _build_patched_args(orig_args, port=9222, user_data_dir=ud)
+        assert patched.startswith('--remote-debugging-port=9222 --remote-allow-origins=* --user-data-dir="')
+        assert patched.endswith("--single-argument %1")
+        assert patched.index("--user-data-dir=") < patched.index("--single-argument")
+
+        is_p, port, has_ud = _parse_cdp_flags(patched)
+        assert is_p is True
+        assert port == 9222
+        assert has_ud is True
+
+        restored = _strip_cdp_flags(patched)
+        assert restored == "--single-argument %1"
+
+        # Must preserve unrelated custom --user-data-dir flags
+        custom_args = '--user-data-dir="D:\\MyCustomProfile" --single-argument %1'
+        assert _strip_cdp_flags(custom_args) == custom_args
+
+    def test_reverse_cdp_junction_roundtrip_on_ntfs(self, isolated_registry: RegistryStore, tmp_path):
+        from auth.cookhook import (
+            ensure_reverse_cdp_junction,
+            revert_reverse_cdp_junction,
+            _is_reparse_point,
+        )
+
+        browser_root = tmp_path / "Helium"
+        fake_exe = browser_root / "Application" / "chrome.exe"
+        fake_exe.parent.mkdir(parents=True)
+        fake_exe.write_bytes(b"")
+
+        user_data = browser_root / "User Data"
+        marker = user_data / "Default" / "Cookies"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("my-real-cookies-data", encoding="utf-8")
+
+        ok, real_dir, err, code = ensure_reverse_cdp_junction(
+            fake_exe,
+            store=isolated_registry,
+            user_data_override=user_data,
+            check_running=False,
+        )
+        assert ok is True, f"ensure failed: {err} ({code})"
+        assert real_dir == browser_root / "User Data Real"
+        assert real_dir.is_dir()
+        assert _is_reparse_point(user_data) is True
+        assert (real_dir / "Default" / "Cookies").read_text(encoding="utf-8") == "my-real-cookies-data"
+        assert (user_data / "Default" / "Cookies").read_text(encoding="utf-8") == "my-real-cookies-data"
+
+        # Idempotent second call
+        ok2, real_dir2, _, _ = ensure_reverse_cdp_junction(
+            fake_exe,
+            store=isolated_registry,
+            user_data_override=user_data,
+            check_running=False,
+        )
+        assert ok2 is True
+        assert real_dir2 == real_dir
+
+        # Revert safely restores normal User Data directory with data intact
+        rev_ok, rev_err = revert_reverse_cdp_junction(
+            exe_path=fake_exe,
+            user_data_override=user_data,
+            store=isolated_registry,
+            check_running=False,
+        )
+        assert rev_ok is True, f"revert failed: {rev_err}"
+        assert not real_dir.exists()
+        assert user_data.is_dir()
+        assert _is_reparse_point(user_data) is False
+        assert (user_data / "Default" / "Cookies").read_text(encoding="utf-8") == "my-real-cookies-data"
+
+
+class TestProxyManagerCompressionAndBehavior:
+    def test_empty_registry_is_honest_no_nodes(self, isolated_registry: RegistryStore):
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        assert pm.nodes == []
+        assert pm.status == ProxyStatus.NO_NODES
+        assert pm.current_country == "NO NODES"
+        assert pm.get_current_node() is None
+        # Must NEVER invent fake 127.0.0.1:1080 nodes
+        assert len(pm.nodes) == 0
+
+    def test_saves_only_working_non_cf_unique_nodes_maximally_compressed(self, isolated_registry: RegistryStore):
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+
+        working_nodes = [
+            ProxyNode(
+                tag=f"DE-Fast-{i}",
+                type="vless",
+                server=f"185.20.10.{i + 1}",
+                server_port=443,
+                country="DE",
+                actual_country="DE",
+                latency_yt=90 + i * 5,
+                latency_ytm=105 + i * 5,
+                available_services=["youtube", "youtube_music"],
+                is_alive=True,
+                extra={"uuid": f"00000000-0000-0000-0000-{i:012d}", "tls": True, "sni": "example.de", "flow": ""},
+            )
+            for i in range(15)
+        ]
+        dead_node = ProxyNode(
+            tag="Dead-US",
+            type="vless",
+            server="198.51.100.1",
+            server_port=443,
+            country="US",
+            is_alive=False,
+            available_services=[],
+        )
+        no_service_node = ProxyNode(
+            tag="NoSvc-NL",
+            type="vless",
+            server="198.51.100.2",
+            server_port=443,
+            country="NL",
+            is_alive=True,
+            available_services=[],
+        )
+        cf_node = ProxyNode(
+            tag="CF-Trap",
+            type="vless",
+            server="104.21.10.5",
+            server_port=443,
+            country="US",
+            is_alive=True,
+            available_services=["youtube"],
+            latency_yt=50,
+        )
+        duplicate_node = ProxyNode(
+            tag="DE-Dup",
+            type="vless",
+            server="185.20.10.1",
+            server_port=443,
+            country="DE",
+            actual_country="DE",
+            latency_yt=200,
+            available_services=["youtube"],
+            is_alive=True,
+            extra={"uuid": "00000000-0000-0000-0000-000000000000", "tls": True},
+        )
+
+        pm.nodes = working_nodes + [dead_node, no_service_node, cf_node, duplicate_node]
+        pm.save()
+
+        # Verify raw REG_BINARY zlib compression size vs full uncompressed dicts
+        found, raw_blob, reg_type = isolated_registry._get_raw("Proxy", "NodesCache")
+        assert found is True
+        assert reg_type == winreg.REG_BINARY
+        full_uncompressed = json.dumps([n.to_dict() for n in pm.nodes]).encode("utf-8")
+        assert len(raw_blob) < len(full_uncompressed) * 0.25
+
+        # Reload in fresh manager: only the 15 unique working non-CF nodes survive
+        pm2 = ProxyManager(store=isolated_registry, auto_start=False)
+        assert len(pm2.nodes) == 15
+        tags = {n.tag for n in pm2.nodes}
+        assert "Dead-US" not in tags
+        assert "NoSvc-NL" not in tags
+        assert "CF-Trap" not in tags
+        assert "DE-Dup" not in tags
+        assert pm2.nodes[0].effective_country == "DE"
+        assert pm2.nodes[0].latency_yt == 90
+        assert pm2.nodes[0].available_services == ["youtube", "youtube_music"]
+
+    def test_custom_proxies_cleaned_and_compressed(self, isolated_registry: RegistryStore):
+        raw = "\n\n# comment line\nvless://abc@1.2.3.4:443#Node1\n\nvless://abc@1.2.3.4:443#Node1\ntrojan://xyz@5.6.7.8:443#Node2\n"
+        cleaned = clean_custom_proxies_text(raw)
+        assert cleaned == "vless://abc@1.2.3.4:443#Node1\ntrojan://xyz@5.6.7.8:443#Node2"
+
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        pm.set_custom_proxies_text(raw)
+        assert pm.get_custom_proxies_text() == cleaned
+
+        found, _, reg_type = isolated_registry._get_raw("Proxy", "CustomProxies")
+        assert found is True
+        assert reg_type == winreg.REG_BINARY
+
+    def test_cloudflare_filter(self):
+        cf = ProxyNode(tag="n1", type="vless", server="104.18.1.2", server_port=443)
+        assert is_cloudflare_or_anycast(cf) is True
+        cf_sni = ProxyNode(tag="n2", type="vless", server="1.2.3.4", server_port=443, extra={"sni": "my.workers.dev"})
+        assert is_cloudflare_or_anycast(cf_sni) is True
+        clean = ProxyNode(tag="n3", type="vless", server="185.20.10.5", server_port=443, extra={"sni": "normal.example.org"})
+        assert is_cloudflare_or_anycast(clean) is False
+
+    def test_singbox_config_idle_1_port_vs_sync_8_ports(self):
+        node = ProxyNode(
+            tag="DE-1",
+            type="vless",
+            server="185.20.10.5",
+            server_port=443,
+            country="DE",
+            extra={"uuid": "11111111-1111-1111-1111-111111111111", "tls": True, "sni": "example.de"},
+        )
+        # Idle config: 1 mixed port only
+        idle_cfg = generate_singbox_config([node], listen_port=DEFAULT_LISTEN_PORT, worker_count=0)
+        assert len(idle_cfg["inbounds"]) == 1
+        assert idle_cfg["inbounds"][0]["listen_port"] == DEFAULT_LISTEN_PORT
+
+        # Sync config: 1 mixed port + 8 worker ports (DEFAULT_LISTEN_PORT + DEFAULT_WORKER_PORT_OFFSET + i)
+        sync_cfg = generate_singbox_config([node], listen_port=DEFAULT_LISTEN_PORT, worker_count=8)
+        assert len(sync_cfg["inbounds"]) == 9
+        worker_ports = [ib["listen_port"] for ib in sync_cfg["inbounds"][1:]]
+        assert worker_ports == [DEFAULT_LISTEN_PORT + DEFAULT_WORKER_PORT_OFFSET + i for i in range(8)]
+
+    def test_shared_port_config_and_validation(self):
+        assert is_valid_shared_port(DEFAULT_SHARED_PORT) is True
+        assert is_valid_shared_port(12215) is True
+        assert is_valid_shared_port(80) is False
+        assert is_valid_shared_port(70000) is False
+        assert is_valid_shared_port(DEFAULT_LISTEN_PORT) is False
+        assert is_valid_shared_port(DEFAULT_CLASH_API_PORT) is False
+        assert is_valid_shared_port(DEFAULT_LISTEN_PORT + DEFAULT_WORKER_PORT_OFFSET) is False
+
+        node = ProxyNode(
+            tag="DE-1",
+            type="vless",
+            server="185.20.10.5",
+            server_port=443,
+            country="DE",
+            extra={"uuid": "11111111-1111-1111-1111-111111111111", "tls": True, "sni": "example.de"},
+        )
+        cfg = generate_singbox_config([node], listen_port=DEFAULT_LISTEN_PORT, worker_count=0, shared_port=10808)
+        inbounds = {ib["tag"]: ib for ib in cfg["inbounds"]}
+        assert set(inbounds.keys()) == {"mixed-in", "shared-in"}
+        assert inbounds["shared-in"]["type"] == "mixed"
+        assert inbounds["shared-in"]["listen"] == "127.0.0.1"
+        assert inbounds["shared-in"]["listen_port"] == 10808
+        global_rule = [r for r in cfg["route"]["rules"] if r.get("outbound") == "GLOBAL"][0]
+        assert "mixed-in" in global_rule["inbound"]
+        assert "shared-in" in global_rule["inbound"]
+
+    def test_shared_port_persistence_and_live_libbox_socket(self, isolated_registry: RegistryStore):
+        import socket
+
+        def _pick_free_ports(count: int) -> list[int]:
+            socks = []
+            ports = []
+            try:
+                for _ in range(count):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.bind(("127.0.0.1", 0))
+                    ports.append(s.getsockname()[1])
+                    socks.append(s)
+            finally:
+                for s in socks:
+                    s.close()
+            return ports
+
+        listen_p, api_p, shared_p = _pick_free_ports(3)
+        pm = ProxyManager(store=isolated_registry, listen_port=listen_p, api_port=api_p, auto_start=False)
+        pm.nodes = [
+            ProxyNode(
+                tag="DE-Live-1",
+                type="socks5",
+                server="185.20.10.5",
+                server_port=1080,
+                country="DE",
+                actual_country="DE",
+                latency_yt=80,
+                latency_ytm=90,
+                available_services=["youtube", "youtube_music"],
+                is_alive=True,
+            )
+        ]
+        pm.current_node_tag = "DE-Live-1"
+        pm.save()
+
+        ok, err = pm.set_shared_port(shared_p)
+        assert ok is True, err
+        # Persistence check in fresh manager
+        pm_reloaded = ProxyManager(store=isolated_registry, listen_port=listen_p, api_port=api_p, auto_start=False)
+        assert pm_reloaded.shared_port == shared_p
+        assert pm_reloaded.shared_port_enabled is False
+
+        try:
+            # Start without shared port -> only internal port listens
+            assert pm.start(worker_count=0) is True
+            assert is_port_in_use(listen_p) is True
+            assert is_port_in_use(shared_p) is False
+
+            # Enable shared port -> external mixed port opens immediately
+            ok, err = pm.set_shared_port_enabled(True)
+            assert ok is True, err
+            assert is_port_in_use(shared_p) is True
+            assert pm.get_state_dict()["shared_port_active"] is True
+
+            # Disable shared port -> external port closes, internal port stays open
+            ok, err = pm.set_shared_port_enabled(False)
+            assert ok is True, err
+            assert is_port_in_use(shared_p) is False
+            assert is_port_in_use(listen_p) is True
+            assert pm.get_state_dict()["shared_port_active"] is False
+        finally:
+            pm.stop()
+
+    def test_egress_parsers_google_cloudflare_aws(self, monkeypatch):
+        import io
+        import urllib.request
+        from network.proxy_manager import (
+            parse_google_sw_data,
+            parse_plain_ip,
+            parse_cloudflare_trace,
+            check_outbound_country,
+        )
+
+        # 1. Google /sw.js_data parser
+        sample_sw = ')]}\'\n\n[["yt.sw.adr",null,[[["zh-TW","TW",null,"103.246.219.152",null,"Generic"]]]]]'
+        assert parse_google_sw_data(sample_sw) == ("TW", "103.246.219.152")
+        assert parse_google_sw_data("garbage") == (None, None)
+
+        # 2. AWS plain IP parser
+        assert parse_plain_ip("213.230.78.170\n") == "213.230.78.170"
+        assert parse_plain_ip("2001:4860:4860::8888\n") == "2001:4860:4860::8888"
+        assert parse_plain_ip("not-an-ip") is None
+
+        # 3. Cloudflare trace parser
+        assert parse_cloudflare_trace("fl=1\nip=185.20.10.5\nloc=NL\n") == ("NL", "185.20.10.5")
+
+        # 4. Fallback chain: Google fails -> Cloudflare fails -> AWS succeeds for IP
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._bio = io.BytesIO(body)
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def __init__(self, mode: str):
+                self.mode = mode
+            def open(self, req, timeout=3.5):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if self.mode == "google" and "sw.js_data" in url:
+                    return _FakeResp(sample_sw.encode("utf-8"))
+                if self.mode == "cf_fallback" and "cdn-cgi/trace" in url:
+                    return _FakeResp(b"ip=185.20.10.5\nloc=DE\n")
+                if self.mode == "aws_fallback" and "amazonaws.com" in url:
+                    return _FakeResp(b"213.230.78.170\n")
+                raise OSError("blocked")
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _FakeOpener("google"))
+        assert check_outbound_country(proxy_url=None) == ("TW", "103.246.219.152")
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _FakeOpener("cf_fallback"))
+        assert check_outbound_country(proxy_url=None) == ("DE", "185.20.10.5")
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _FakeOpener("aws_fallback"))
+        assert check_outbound_country(proxy_url=None) == (None, "213.230.78.170")

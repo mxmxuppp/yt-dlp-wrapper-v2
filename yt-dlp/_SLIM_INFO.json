@@ -1,0 +1,14 @@
+{
+  "source_path": "C:\\Users\\User\\AppData\\Local\\Programs\\Python\\Python314\\Lib\\site-packages\\yt_dlp",
+  "target_path": "F:\\OffProjects\\yt-dlp-wrapper\\yt-dlp\\yt_dlp",
+  "original_size_bytes": 21301062,
+  "slim_size_bytes": 2116444,
+  "saved_size_bytes": 19184618,
+  "savings_percentage": 90.1,
+  "retained_extractors": [
+    "youtube",
+    "instagram",
+    "generic",
+    "rtmp"
+  ]
+}

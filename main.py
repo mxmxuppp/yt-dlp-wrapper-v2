@@ -1,0 +1,258 @@
+# -*- coding: utf-8 -*-
+"""
+main.py
+Single pure-Python 3.14 entrypoint for yt-dlp-wrapper v2:
+- --ffmpeg-worker <req> <resp>  : Isolated _ffmpeg.pyd worker (intercepted first before all imports)
+- --daemon / --autostart        : Resident Win32 Tray + Proxy + Cookie + Event Clipboard daemon
+- --ui / default                : Edge WebView2 TUI window (wakes cached window in 0-15ms via Named Pipe)
+- --url <URL>, --open-dir <DIR>, --settings, --mode <audio|video>, --shift
+- --verbose / -v                : Verbose call tracing & debug logging
+- --install-menu / --uninstall-menu / --install-autostart / --uninstall-autostart
+  --install-all / --uninstall-all / --create-shortcut / --status-integration
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import logging
+from pathlib import Path
+
+# 0. Instant isolated FFmpeg worker intercept BEFORE any heavy imports
+if len(sys.argv) > 1 and sys.argv[1] == "--ffmpeg-worker":
+    _proj = Path(__file__).resolve().parent
+    if str(_proj) not in sys.path:
+        sys.path.insert(0, str(_proj))
+    from downloader.ffmpeg_worker import run_worker_cli
+    sys.exit(run_worker_cli(sys.argv[2:]))
+
+_PROJECT_ROOT = Path(__file__).resolve().parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# 1. Fast-path wake of cached UI window (0-15ms) + pythonw.exe delegation for GUI launches
+if sys.platform == "win32":
+    _raw_args = sys.argv[1:]
+    _CLI_ONLY_FLAGS = {
+        "--ffmpeg-worker",
+        "--daemon",
+        "--autostart",
+        "--install-menu",
+        "--uninstall-menu",
+        "--install-autostart",
+        "--uninstall-autostart",
+        "--install-start-menu",
+        "--uninstall-start-menu",
+        "--install-all",
+        "--uninstall-all",
+        "--status-integration",
+        "--create-shortcut",
+        "-h",
+        "--help",
+        "--version",
+    }
+    if not any(a in _CLI_ONLY_FLAGS for a in _raw_args):
+        _url = None
+        _dir = None
+        _mode = None
+        _open_settings = "--settings" in _raw_args
+        _shift = "--shift" in _raw_args
+        for _i, _a in enumerate(_raw_args):
+            if _a == "--url" and _i + 1 < len(_raw_args):
+                _url = _raw_args[_i + 1]
+            elif _a == "--open-dir" and _i + 1 < len(_raw_args):
+                _dir = _raw_args[_i + 1]
+            elif _a.startswith("--open-dir="):
+                _dir = _a.split("=", 1)[1].strip("\"'")
+            elif _a == "--mode" and _i + 1 < len(_raw_args):
+                _mode = _raw_args[_i + 1].strip().lower()
+
+        from daemon.pipe_ipc import try_show_existing_ui
+        if try_show_existing_ui(
+            url=_url,
+            current_dir=_dir,
+            open_settings=_open_settings,
+            mode=_mode,
+            auto_download=bool(_mode or _shift),
+            shift=_shift,
+        ):
+            sys.exit(0)
+
+        # Re-launch detached via pythonw.exe so no console window flashes
+        if sys.executable.lower().endswith("python.exe") and "--no-relaunch" not in _raw_args:
+            _pythonw = Path(sys.executable).parent / "pythonw.exe"
+            if _pythonw.is_file():
+                import subprocess
+                subprocess.Popen(
+                    [str(_pythonw), str(Path(__file__).resolve())] + _raw_args,
+                    cwd=str(_PROJECT_ROOT),
+                    creationflags=0x08000000 | 0x00000008,
+                )
+                sys.exit(0)
+
+# Safe stdout/stderr streams under pythonw.exe
+if sys.stdout is None:
+    class _NullStream:
+        def write(self, *a, **k): pass
+        def flush(self): pass
+        def isatty(self): return False
+    sys.stdout = _NullStream()  # type: ignore
+if sys.stderr is None:
+    sys.stderr = sys.stdout
+
+from core.paths import init_secure_temp_env, get_app_tmp_dir, ensure_local_ytdlp_in_path
+init_secure_temp_env()
+
+
+def _configure_logging() -> None:
+    handlers: list[logging.Handler] = []
+    if sys.stderr and hasattr(sys.stderr, "write"):
+        handlers.append(logging.StreamHandler(sys.stderr))
+    else:
+        handlers.append(logging.NullHandler())
+    try:
+        log_path = get_app_tmp_dir() / "daemon.log"
+        handlers.append(logging.FileHandler(str(log_path), encoding="utf-8", mode="a"))
+    except Exception:
+        pass
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=handlers,
+    )
+
+
+def _handle_integration_cli(args: list[str]) -> bool:
+    integration_flags = {
+        "--install-menu", "--uninstall-menu",
+        "--install-autostart", "--uninstall-autostart",
+        "--install-start-menu", "--uninstall-start-menu",
+        "--install-all", "--uninstall-all",
+        "--create-shortcut", "--status-integration",
+    }
+    if not any(a in integration_flags for a in args):
+        return False
+
+    from core.config import save_app_config
+    from system.windows_integration import (
+        set_context_menu,
+        set_autostart,
+        set_start_menu_shortcut,
+        create_desktop_shortcut,
+        get_integration_info,
+    )
+
+    if "--install-menu" in args or "--install-all" in args:
+        ok = set_context_menu(True)
+        if ok:
+            save_app_config({"context_menu_enabled": True})
+        print(f"[Контекстное меню] Установка: {'OK' if ok else 'ОШИБКА'}")
+
+    if "--uninstall-menu" in args or "--uninstall-all" in args:
+        ok = set_context_menu(False)
+        if ok:
+            save_app_config({"context_menu_enabled": False})
+        print(f"[Контекстное меню] Удаление: {'OK' if ok else 'ОШИБКА'}")
+
+    if "--install-autostart" in args or "--install-all" in args:
+        ok = set_autostart(True)
+        if ok:
+            save_app_config({"autostart_enabled": True})
+        print(f"[Автозагрузка] Установка: {'OK' if ok else 'ОШИБКА'}")
+
+    if "--uninstall-autostart" in args or "--uninstall-all" in args:
+        ok = set_autostart(False)
+        if ok:
+            save_app_config({"autostart_enabled": False})
+        print(f"[Автозагрузка] Удаление: {'OK' if ok else 'ОШИБКА'}")
+
+    if "--install-start-menu" in args or "--install-all" in args:
+        ok = set_start_menu_shortcut(True)
+        print(f"[Меню Пуск / shell:programs] Регистрация: {'OK' if ok else 'ОШИБКА'}")
+
+    if "--uninstall-start-menu" in args or "--uninstall-all" in args:
+        ok = set_start_menu_shortcut(False)
+        print(f"[Меню Пуск / shell:programs] Удаление: {'OK' if ok else 'ОШИБКА'}")
+
+    if "--create-shortcut" in args:
+        ok = create_desktop_shortcut()
+        print(f"[Ярлык на Рабочем столе] {'OK' if ok else 'ОШИБКА'}")
+
+    if "--status-integration" in args:
+        info = get_integration_info()
+        print("Статус интеграции с Windows:")
+        print(f"  Режим:            {info['mode_label']}")
+        print(f"  Автозагрузка:     {'ВКЛ' if info['autostart_enabled'] else 'ВЫКЛ'} ({info['autostart_command'] or 'нет'})")
+        print(f"  Контекстное меню: {'ВКЛ' if info['context_menu_enabled'] else 'ВЫКЛ'} ({info['context_menu_command'] or 'нет'})")
+        print(f"  Меню Пуск (Поиск): {'ВКЛ' if info['start_menu_enabled'] else 'ВЫКЛ'} ({info['start_menu_path']})")
+
+    return True
+
+
+def main() -> None:
+    _configure_logging()
+    args = sys.argv[1:]
+
+    if "--version" in args:
+        from core.version import APP_VERSION
+        print(f"yt-dlp-wrapper v{APP_VERSION}")
+        return
+
+    if "-h" in args or "--help" in args:
+        print(
+            "yt-dlp-wrapper v2 (YouTube & YouTube Music)\n"
+            "Flags:\n"
+            "  --daemon / --autostart      Run resident tray daemon\n"
+            "  --url <URL>                 Pre-fill / scrape URL\n"
+            "  --open-dir <PATH>           Set working download directory\n"
+            "  --settings                  Open UI directly on Settings screen\n"
+            "  --mode <audio|video>        Quick auto-download mode\n"
+            "  --shift                     Auto-download recommended format\n"
+            "  --verbose / -v              Enable verbose tracing\n"
+            "  --install-menu / --uninstall-menu\n"
+            "  --install-autostart / --uninstall-autostart\n"
+            "  --install-start-menu / --uninstall-start-menu\n"
+            "  --install-all / --uninstall-all\n"
+            "  --create-shortcut / --status-integration\n"
+        )
+        return
+
+    from core.tracer import check_and_apply_verbose_args, is_verbose
+    check_and_apply_verbose_args(args)
+    verbose_mode = is_verbose()
+
+    if _handle_integration_cli(args):
+        return
+
+    # Resident Daemon mode (NEVER loads yt-dlp, quickjs, pywebview, PIL, mutagen, tkinter)
+    if "--daemon" in args or "--autostart" in args:
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+                if hwnd:
+                    ctypes.windll.user32.ShowWindow(hwnd, 0)
+                    ctypes.windll.kernel32.FreeConsole()
+            except Exception:
+                pass
+
+        from daemon.app_daemon import AppDaemon
+        daemon = AppDaemon(verbose=verbose_mode)
+        if daemon.start():
+            try:
+                daemon.wait()
+            except (KeyboardInterrupt, SystemExit):
+                pass
+            finally:
+                daemon.stop()
+        os._exit(0)
+
+    # UI process: add local yt-dlp & quickjs paths, then launch Edge WebView2 TUI
+    ensure_local_ytdlp_in_path()
+    from ui.window import run_web_app
+    run_web_app(args)
+
+
+if __name__ == "__main__":
+    main()

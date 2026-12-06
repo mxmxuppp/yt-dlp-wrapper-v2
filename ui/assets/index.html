@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>yt-dlp-wrapper</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="app-container">
+    <!-- Persistent Header Status Bar -->
+    <header id="terminal-header">
+      <div class="status-row">
+        <span id="badge-proxy" class="badge white clickable" title="Настройки прокси [3]">Proxy (OFF)</span>
+        <span class="status-sep">  </span>
+        <span id="badge-yt" class="badge white clickable" title="CookHook YouTube [2]">YT</span>
+        <span id="toast-banner" class="toast-banner hidden"></span>
+      </div>
+      <div class="dir-row">
+        <span id="current-dir-display" class="cyan-text clickable" title="Сменить рабочую папку [4]">C:\Users\Downloads</span>
+        <span id="btn-change-dir" class="bracket-btn dim clickable">[Выбрать папку]</span>
+      </div>
+      <div class="terminal-divider"></div>
+    </header>
+
+    <!-- Fixed Top Back Navigation Bar (Settings Subscreens) -->
+    <nav id="subscreen-nav-bar" class="subscreen-nav-bar hidden">
+      <button id="btn-top-go-back" class="bracket-btn cyan btn-go-back top-back-btn">
+        <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8H3"/><path d="M7.5 3.5L3 8l4.5 4.5"/></svg>
+        <span>[0] Назад (Esc)</span>
+      </button>
+    </nav>
+
+    <!-- Screen 1: URL Input -->
+    <section id="screen-input" class="screen-view active">
+      <div class="prompt-line">
+        <span class="prompt-label cyan-text">URL</span>
+        <span class="prompt-arrow">&gt;</span>
+        <div class="input-wrapper">
+          <input type="text" id="url-input" spellcheck="false" autocomplete="off" placeholder="Вставьте ссылку YouTube или YouTube Music..." autofocus />
+        </div>
+        <button id="btn-paste" class="bracket-btn" title="Вставить из буфера обмена">[Вставить]</button>
+        <button id="btn-submit" class="bracket-btn cyan" title="Анализировать ссылку">[Enter ↵]</button>
+      </div>
+
+      <div id="active-dl-banner" class="terminal-banner yellow-text hidden">
+        <span>[~]</span> Идет активная загрузка в фоне.
+        <button id="btn-return-dl" class="bracket-btn cyan">[ Вернуться к прогрессу ]</button>
+      </div>
+
+      <div class="footer-hints">
+        <span class="hint-item clickable" id="hint-settings"><span class="cyan-text">[1]</span> Настройки</span>
+        <span class="hint-sep">│</span>
+        <span class="hint-item clickable" id="hint-cookhook"><span class="cyan-text">[2]</span> CookHook</span>
+        <span class="hint-sep">│</span>
+        <span class="hint-item clickable" id="hint-proxy"><span class="cyan-text">[3]</span> Прокси</span>
+        <span class="hint-sep">│</span>
+        <span class="hint-item clickable" id="hint-dir"><span class="cyan-text">[4]</span> Папка</span>
+        <span class="hint-sep">│</span>
+        <span class="hint-item clickable" id="hint-history"><span class="cyan-text">[5]</span> История</span>
+        <span class="hint-sep">│</span>
+        <span class="hint-item dim-text"><span class="cyan-text">Shift+Enter</span> - Скачать сразу</span>
+      </div>
+    </section>
+
+    <!-- Screen 2: Scraping -->
+    <section id="screen-scraping" class="screen-view">
+      <div class="terminal-banner">
+        <span class="cyan-text">[~]</span> Получение информации о медиа... <span id="ascii-spinner" class="cyan-text">/</span>
+      </div>
+      <div class="action-row">
+        <button id="btn-cancel-scrape" class="bracket-btn">[ Отмена (Esc) ]</button>
+      </div>
+    </section>
+
+    <!-- Screen 3: Format Selection -->
+    <section id="screen-format" class="screen-view">
+      <div class="media-card">
+        <div class="card-content-row">
+          <div id="media-thumb-box" class="media-thumb-box hidden">
+            <img id="media-card-thumb" class="media-thumb-img" alt="" />
+            <span id="media-thumb-duration" class="media-thumb-duration hidden">00:00</span>
+          </div>
+          <div class="card-text-col">
+            <div id="media-card-title" class="card-title">Название медиафайла</div>
+            <div id="media-card-meta" class="card-meta dim-text">Автор: Неизвестен │ Длительность: 00:00</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="format-options-container" class="format-groups-scroll"></div>
+
+      <div class="format-input-line">
+        <span class="prompt-label cyan-text">Формат</span>
+        <span id="format-prompt-range" class="dim-text">[1-8, Enter для #1, 0 для отмены]</span>
+        <span class="prompt-arrow">&gt;</span>
+        <input type="text" id="format-choice-input" maxlength="4" autocomplete="off" />
+        <button id="btn-format-submit" class="bracket-btn cyan">[Выбрать]</button>
+        <button id="btn-format-cancel" class="bracket-btn">[Отмена (Esc)]</button>
+      </div>
+    </section>
+
+    <!-- Screen 4: Downloading -->
+    <section id="screen-downloading" class="screen-view">
+      <div class="terminal-banner">
+        <span class="cyan-text">[&gt;]</span> Загрузка: <span id="downloading-format-label" class="white-text">...</span>
+      </div>
+
+      <div class="progress-box">
+        <div class="progress-ascii-row">
+          <span class="progress-bracket">[</span>
+          <span id="bar-fill" class="bar-fill"></span>
+          <span id="bar-empty" class="bar-empty">------------------------------</span>
+          <span class="progress-bracket">]</span>
+          <span id="bar-percent" class="bar-percent cyan-text">0%</span>
+        </div>
+        <div class="progress-stats-row">
+          <span id="bar-speed" class="stat-item">0.0 МБ/с</span>
+          <span class="stat-sep">│</span>
+          <span id="bar-eta" class="stat-item">ETA 00:00</span>
+        </div>
+        <div id="bar-step" class="progress-step-desc dim-text">Инициализация параметров...</div>
+      </div>
+
+      <div class="action-row">
+        <button id="btn-cancel-download" class="bracket-btn red">[ Отмена (Esc) ]</button>
+      </div>
+    </section>
+
+    <!-- Screen 5: Complete -->
+    <section id="screen-complete" class="screen-view">
+      <div class="terminal-banner green-text">
+        <span>[OK]</span> Загрузка успешно завершена (<span id="complete-elapsed">0.0</span> с):
+      </div>
+      <div id="complete-filepath" class="path-card"></div>
+      <div id="complete-auto-close-bar" class="auto-close-bar dim-text hidden">
+        <span id="complete-auto-close-text">Окно закроется через 5 с...</span>
+        <button id="btn-cancel-auto-close" class="bracket-btn yellow">[ Оставить открытым ]</button>
+      </div>
+      <div class="action-row">
+        <button id="btn-copy-file" class="bracket-btn cyan">[ Копировать файл (C) ]</button>
+        <button id="btn-open-folder" class="bracket-btn">[ Открыть папку ]</button>
+        <button id="btn-open-file" class="bracket-btn">[ Открыть файл ]</button>
+        <button id="btn-again" class="bracket-btn">[ Скачать еще (Enter) ]</button>
+      </div>
+    </section>
+
+    <!-- Screen 6: Error -->
+    <section id="screen-error" class="screen-view">
+      <div class="terminal-banner red-text">
+        <span>[!]</span> Ошибка:
+      </div>
+      <div id="error-text-display" class="error-card"></div>
+      <div class="action-row">
+        <button id="btn-error-back" class="bracket-btn">[ Назад (Enter) ]</button>
+      </div>
+    </section>
+
+    <!-- Screen 6b: Download History -->
+    <section id="screen-history" class="screen-view">
+      <div class="history-header-row">
+        <div class="section-title cyan-text" style="margin-bottom: 0;">ИСТОРИЯ ЗАГРУЗОК <span id="history-count" class="dim-text">(0)</span></div>
+        <button type="button" id="btn-history-clear" class="bracket-btn red hidden" title="Очистить всю историю">[ Очистить ]</button>
+      </div>
+      <div class="history-toolbar">
+        <div class="history-filters" id="history-filters">
+          <button type="button" class="history-filter-btn active" data-filter="all">Все</button>
+          <button type="button" class="history-filter-btn" data-filter="video">Видео</button>
+          <button type="button" class="history-filter-btn" data-filter="audio">Аудио</button>
+        </div>
+        <div class="history-search-wrap">
+          <input type="text" id="history-search-input" spellcheck="false" autocomplete="off" placeholder="Поиск по названию или автору..." />
+        </div>
+      </div>
+      <div id="history-list-container" class="scrollable-selection-list history-list"></div>
+    </section>
+
+    <!-- Screen 7: Settings Hub -->
+    <section id="screen-settings-hub" class="screen-view">
+      <div class="section-title cyan-text">НАСТРОЙКИ</div>
+      <div class="settings-menu-list">
+        <div class="menu-item clickable" id="menu-hub-postprocess">
+          <div class="menu-item-head">
+            <svg class="ui-icon menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="4" x2="14" y2="4"/><circle cx="5.5" cy="4" r="1.5" fill="var(--bg-card)"/><line x1="2" y1="8" x2="14" y2="8"/><circle cx="10.5" cy="8" r="1.5" fill="var(--bg-card)"/><line x1="2" y1="12" x2="14" y2="12"/><circle cx="6.5" cy="12" r="1.5" fill="var(--bg-card)"/></svg>
+            <span class="cyan-text">[1]</span> <span>Пост-обработка</span>
+          </div>
+          <div class="menu-item-desc dim-text" id="hub-desc-postprocess">Обложки, 1:1, метаданные, субтитры</div>
+        </div>
+        <div class="menu-item clickable" id="menu-hub-download">
+          <div class="menu-item-head">
+            <svg class="ui-icon menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7.5"/><path d="M4.5 6.8L8 10.3l3.5-3.5"/><path d="M2.5 12.5h11"/></svg>
+            <span class="cyan-text">[2]</span> <span>Загрузка</span>
+          </div>
+          <div class="menu-item-desc dim-text" id="hub-desc-download">Контейнеры, кодеки, аудио, потоки, шаблоны</div>
+        </div>
+        <div class="menu-item clickable" id="menu-hub-proxy">
+          <div class="menu-item-head">
+            <svg class="ui-icon menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a9 9 0 0 1 2.5 6A9 9 0 0 1 8 14a9 9 0 0 1-2.5-6A9 9 0 0 1 8 2z"/></svg>
+            <span class="cyan-text">[3]</span> <span>Сеть и прокси</span>
+          </div>
+          <div class="menu-item-desc dim-text" id="hub-desc-proxy">sing-box, ноды, регион, пинги, Direct, подписки</div>
+        </div>
+        <div class="menu-item clickable" id="menu-hub-cookhook">
+          <div class="menu-item-head">
+            <svg class="ui-icon menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14"/><path d="M12 8v2.2"/><path d="M14 8v1.6"/></svg>
+            <span class="cyan-text">[4]</span> <span>Работа с cookie (YouTube)</span>
+          </div>
+          <div class="menu-item-desc dim-text" id="hub-desc-cookhook">CookHook: сбор кук, профиль браузера, ярлыки CDP</div>
+        </div>
+        <div class="menu-item clickable" id="menu-hub-winint">
+          <div class="menu-item-head">
+            <svg class="ui-icon menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="0.6"/><rect x="9" y="2" width="5" height="5" rx="0.6"/><rect x="2" y="9" width="5" height="5" rx="0.6"/><rect x="9" y="9" width="5" height="5" rx="0.6"/></svg>
+            <span class="cyan-text">[5]</span> <span>Интеграция с Windows</span>
+          </div>
+          <div class="menu-item-desc dim-text" id="hub-desc-winint">Автозапуск, контекстное меню, ярлык</div>
+        </div>
+        <div class="menu-item clickable" id="menu-hub-ytdlp">
+          <div class="menu-item-head">
+            <svg class="ui-icon menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 6.5A5.2 5.2 0 0 0 3.5 5"/><path d="M3 2.5V5.5h3"/><path d="M3 9.5A5.2 5.2 0 0 0 12.5 11"/><path d="M13 13.5v-3h-3"/></svg>
+            <span class="cyan-text">[6]</span> <span>Ядро yt-dlp (обновления)</span>
+          </div>
+          <div class="menu-item-desc dim-text" id="hub-desc-ytdlp">Версия, солвер EJS, автообновление при простое</div>
+        </div>
+        <div class="menu-item clickable" id="menu-hub-appupdate">
+          <div class="menu-item-head">
+            <svg class="ui-icon menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M2.5 12.5h11"/></svg>
+            <span class="cyan-text">[7]</span> <span>Обновление программы</span>
+          </div>
+          <div class="menu-item-desc dim-text" id="hub-desc-appupdate">GitHub Releases, автообновление portable-сборки</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 8: Post-processing -->
+    <section id="screen-settings-postprocess" class="screen-view">
+      <div class="section-title cyan-text">Пост-обработка (FFmpeg и метаданные)</div>
+      <div class="settings-list">
+        <div class="setting-row clickable" id="row-pp-embed-thumb">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1"/><circle cx="5.5" cy="6" r="1"/><path d="M2.5 11.5l3.2-3.2 2.3 2.3 2.2-2.2 3.3 3.1"/></svg><span class="cyan-text">[1]</span> Вшивание обложек:</span>
+          <button id="btn-pp-embed-thumb" class="bracket-toggle">[ ВКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-pp-crop-cover">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 2v9.5H14"/><path d="M2 4.5h9.5V14"/></svg><span class="cyan-text">[2]</span> Обрезка обложек треков до 1:1:</span>
+          <button id="btn-pp-crop-cover" class="bracket-toggle">[ ВКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-pp-embed-meta">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8.5V3a.5.5 0 0 1 .5-.5h5.5l5 5-5.5 5.5-5.5-4.5z"/><circle cx="5.5" cy="5.5" r="0.8" fill="currentColor"/></svg><span class="cyan-text">[3]</span> Вшивание метаданных (главы, теги):</span>
+          <button id="btn-pp-embed-meta" class="bracket-toggle">[ ВКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-pp-download-subs">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="1"/><path d="M4.5 8.5h3M9.5 8.5h2M4.5 10.5h5"/></svg><span class="cyan-text">[4]</span> Вшивание субтитров:</span>
+          <button id="btn-pp-download-subs" class="bracket-toggle">[ ВЫКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-pp-sub-langs">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5h6M5.5 3v1.5M3.5 4.5c0 2.5 1.8 4.2 4 5M7.5 4.5c-.5 2-2 3.8-4.5 5"/><path d="M9.2 13l2-5.5 2 5.5M9.9 11.2h2.6"/></svg><span class="cyan-text">[5]</span> Языки субтитров:</span>
+          <span id="val-pp-sub-langs" class="setting-val cyan-text">ru, en</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 9: Download Settings -->
+    <section id="screen-settings-download" class="screen-view">
+      <div class="section-title cyan-text">Параметры загрузки и форматов</div>
+      <div class="settings-list">
+        <div class="setting-row clickable" id="row-dl-video-fmt">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="1"/><path d="M6.5 6l4 2-4 2V6z"/></svg><span class="cyan-text">[1]</span> Видео-контейнер:</span>
+          <span id="val-dl-video-fmt" class="setting-val cyan-text">MP4</span>
+        </div>
+        <div class="setting-row clickable" id="row-dl-audio-codec">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8h1.5l1.5-3.5 2 7 2-5.5 1.5 2h2.5"/></svg><span class="cyan-text">[2]</span> Аудио-кодек для видео:</span>
+          <span id="val-dl-audio-codec" class="setting-val cyan-text">AAC</span>
+        </div>
+        <div class="setting-row clickable" id="row-dl-audio-fmt">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 12V4l7-1.5V10.5"/><circle cx="4.5" cy="12" r="1.5"/><circle cx="11.5" cy="10.5" r="1.5"/></svg><span class="cyan-text">[3]</span> Аудио-формат (треки):</span>
+          <span id="val-dl-audio-fmt" class="setting-val cyan-text">OPUS</span>
+        </div>
+        <div class="setting-row clickable" id="row-dl-mp3-quality">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a5.5 5.5 0 1 1 10 0"/><path d="M8 9.5l2.5-3"/></svg><span class="cyan-text">[4]</span> Качество MP3:</span>
+          <span id="val-dl-mp3-quality" class="setting-val cyan-text">BEST</span>
+        </div>
+        <div class="setting-row clickable" id="row-dl-no-overwrites">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l5 2v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4l5-2z"/><path d="M5.8 8.2l1.5 1.5 3-3"/></svg><span class="cyan-text">[5]</span> Не перезаписывать существующие:</span>
+          <button id="btn-dl-no-overwrites" class="bracket-toggle">[ ВКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-dl-fragments">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2L3.5 9h4.5l-1 5L12.5 7H8l1-5z"/></svg><span class="cyan-text">[6]</span> Потоков скачивания:</span>
+          <span id="val-dl-fragments" class="setting-val cyan-text">5</span>
+        </div>
+        <div class="setting-row clickable" id="row-dl-tmpl-audio">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2h5.5L13 5.5V14H4V2z"/><path d="M9.5 2v3.5H13"/><path d="M6.5 9h4M6.5 11.5h3"/></svg><span class="cyan-text">[7]</span> Шаблон имени аудио:</span>
+          <span id="val-dl-tmpl-audio" class="setting-val dim-text">%(artist,uploader)s - %(title)s.%(ext)s</span>
+        </div>
+        <div class="setting-row clickable" id="row-dl-tmpl-video">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2h5.5L13 5.5V14H4V2z"/><path d="M9.5 2v3.5H13"/><path d="M6.5 9h4M6.5 11.5h3"/></svg><span class="cyan-text">[8]</span> Шаблон имени видео:</span>
+          <span id="val-dl-tmpl-video" class="setting-val dim-text">%(artist,uploader)s - %(title)s.%(ext)s</span>
+        </div>
+        <div class="setting-row clickable" id="row-dl-copy-clip">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4.5" width="8" height="9.5" rx="1"/><path d="M3 11.5V3a1 1 0 0 1 1-1h6.5"/></svg><span class="cyan-text">[9]</span> Копировать в буфер после загрузки:</span>
+          <button id="btn-dl-copy-clip" class="bracket-toggle">[ ВЫКЛ ]</button>
+        </div>
+        <div class="setting-row" id="row-dl-auto-close">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.4"/></svg><span class="cyan-text">[A]</span> Закрывать окно после загрузки:</span>
+          <div class="slider-control" id="auto-close-slider-wrap">
+            <div class="slider-track-wrap">
+              <input type="range" id="slider-dl-auto-close" class="tui-slider" min="0" max="31" step="1" value="31" aria-label="Закрывать окно после загрузки" />
+              <div class="slider-ticks" id="auto-close-ticks" aria-hidden="true"></div>
+            </div>
+            <span id="val-dl-auto-close" class="slider-value cyan-text">Не закрывать</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 9b: Filename Template Editor (Presets + Tag Constructor + Live Preview) -->
+    <section id="screen-settings-template" class="screen-view">
+      <div id="tmpl-editor-title" class="section-title cyan-text">Шаблон имени файла</div>
+
+      <div class="tmpl-section-label dim-text">Быстрые пресеты:</div>
+      <div id="tmpl-presets-list" class="tmpl-presets-list"></div>
+
+      <div class="tmpl-section-label dim-text" style="margin-top: 8px;">Конструктор шаблона (расширение добавится автоматически):</div>
+      <div class="prompt-line tmpl-input-line">
+        <span class="prompt-arrow">&gt;</span>
+        <div class="input-wrapper">
+          <input type="text" id="tmpl-editor-input" spellcheck="false" autocomplete="off" placeholder="{Автор} - {Название}" />
+        </div>
+        <span id="tmpl-editor-ext" class="dim-text">.opus</span>
+      </div>
+
+      <div class="tmpl-preview-bar">
+        <span class="dim-text">Итог:</span>
+        <span id="tmpl-editor-preview" class="white-text">Daft Punk - Get Lucky.opus</span>
+      </div>
+
+      <div class="tmpl-chips-block">
+        <div id="tmpl-tag-buttons" class="tmpl-chips-row"></div>
+        <div class="tmpl-chips-row tmpl-sep-row">
+          <span class="dim-text tmpl-sep-label">Разделители:</span>
+          <button type="button" class="tmpl-chip sep" data-insert=" - "> - </button>
+          <button type="button" class="tmpl-chip sep" data-insert=" — "> — </button>
+          <button type="button" class="tmpl-chip sep" data-insert="_">_</button>
+          <button type="button" class="tmpl-chip sep" data-insert=" / ">/ (папка)</button>
+          <button type="button" class="tmpl-chip sep" data-wrap="()">( ... )</button>
+          <button type="button" class="tmpl-chip sep" data-wrap="[]">[ ... ]</button>
+        </div>
+      </div>
+
+      <div class="action-row">
+        <button type="button" id="btn-tmpl-save" class="bracket-btn cyan">[ Сохранить (Enter) ]</button>
+        <button type="button" id="btn-tmpl-default" class="bracket-btn yellow">[ По умолчанию ]</button>
+        <button type="button" id="btn-tmpl-clear" class="bracket-btn">[ Очистить ]</button>
+      </div>
+    </section>
+
+    <!-- Screen 10: Proxy Settings -->
+    <section id="screen-settings-proxy" class="screen-view">
+      <div class="section-title cyan-text">Сеть и прокси (sing-box)</div>
+
+      <div class="terminal-status-box">
+        <div class="status-line">
+          <span class="status-key">Статус sing-box:</span>
+          <span id="proxy-status-process" class="dim-text">[Остановлен]</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Страна и нода:</span>
+          <span id="proxy-status-node" class="white-text">NO NODES</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Рабочих нод (сжато в реестре):</span>
+          <span id="proxy-status-pool" class="cyan-text">0</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Источник:</span>
+          <span id="proxy-status-sub" class="dim-text">-</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Задержка сети:</span>
+          <span id="proxy-pings-display" class="dim-text">—</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Общий порт (HTTP/SOCKS5):</span>
+          <span id="proxy-status-shared" class="dim-text">[Выключен]</span>
+          <span class="direct-toggles" style="margin-left: 6px;">
+            <button id="btn-copy-shared-http" class="bracket-btn hidden" title="Скопировать HTTP-прокси для клиента">[HTTP]</button>
+            <button id="btn-copy-shared-socks" class="bracket-btn hidden" title="Скопировать SOCKS5-прокси для клиента">[SOCKS5]</button>
+          </span>
+        </div>
+        <div id="proxy-sync-indicator" class="sync-banner yellow-text hidden">
+          [~] Идет обновление и проверка пула прокси...
+        </div>
+      </div>
+
+      <div class="settings-list">
+        <div class="setting-row clickable" id="row-px-toggle">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v5"/><path d="M4.8 4.2a5.5 5.5 0 1 0 6.4 0"/></svg><span class="cyan-text">[1]</span> Использовать прокси:</span>
+          <button id="btn-px-toggle" class="bracket-toggle">[ ВКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-px-rotate">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 6.5A5.2 5.2 0 0 0 3.5 5"/><path d="M3 2.5V5.5h3"/><path d="M3 9.5A5.2 5.2 0 0 0 12.5 11"/><path d="M13 13.5v-3h-3"/></svg><span class="cyan-text">[2]</span> Сменить ноду:</span>
+          <span class="cyan-text">Следующая рабочая нода</span>
+        </div>
+        <div class="setting-row clickable" id="row-px-region">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M2.3 8h11.4"/><path d="M8 2a8.5 8.5 0 0 1 2.4 6A8.5 8.5 0 0 1 8 14a8.5 8.5 0 0 1-2.4-6A8.5 8.5 0 0 1 8 2z"/></svg><span class="cyan-text">[3]</span> Сменить регион / страну:</span>
+          <span class="cyan-text">Переключить регион</span>
+        </div>
+        <div class="setting-row clickable" id="row-px-source">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5l3-3"/><path d="M5 11a2.5 2.5 0 0 1 0-3.5l1.5-1.5"/><path d="M11 5a2.5 2.5 0 0 1 0 3.5L9.5 10"/></svg><span class="cyan-text">[4]</span> URL подписки:</span>
+          <span id="val-px-source-type" class="dim-text">Изменить ссылку / режим</span>
+        </div>
+        <div class="setting-row" id="row-px-direct">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8h11"/><path d="M10 4.5L13.5 8 10 11.5"/></svg><span class="cyan-text">[5]</span> Пробовать Direct:</span>
+          <span class="direct-toggles">
+            <button id="btn-direct-yt" class="bracket-btn" title="Переключить Direct для YouTube">[YT: ВЫКЛ]</button>
+            <button id="btn-direct-ytm" class="bracket-btn" title="Переключить Direct для YouTube Music">[YTM: ВЫКЛ]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable" id="row-px-sync">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[6]</span> Обновить пул прокси:</span>
+          <span id="val-px-last-sync" class="green-text">Проверить и сжать</span>
+        </div>
+        <div class="setting-row clickable" id="row-px-custom">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2-7.5 7.5-2.5.5.5-2.5 7.5-7.5z"/></svg><span class="cyan-text">[7]</span> Свои прокси (редактор):</span>
+          <span class="dim-text">Редактировать / импорт файла</span>
+        </div>
+        <div class="setting-row clickable" id="row-px-shared">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="11" height="4" rx="0.8"/><rect x="2.5" y="9" width="11" height="4" rx="0.8"/><circle cx="5" cy="5" r="0.6" fill="currentColor"/><circle cx="5" cy="11" r="0.6" fill="currentColor"/></svg><span class="cyan-text">[8]</span> Общий системный порт:</span>
+          <span class="direct-toggles">
+            <button id="btn-px-shared-toggle" class="bracket-toggle">[ ВЫКЛ ]</button>
+            <button id="btn-px-shared-port" class="bracket-btn cyan" title="Изменить номер общего порта">[Порт: 10808]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable hidden" id="row-px-cancel-sync">
+          <span class="setting-key"><span class="red-text">[c]</span> Отменить обновление прокси</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 10b: Custom Proxies Editor -->
+    <section id="screen-settings-custom-proxies" class="screen-view">
+      <div class="section-title cyan-text">Редактор своих прокси (хранится сжато в реестре)</div>
+      <div class="dim-text" style="margin-bottom: 6px; font-size: 12px;">
+        Поддерживаются ссылки vless://, trojan://, vmess://, ss://, hysteria2://, socks5://, http:// и Clash YAML:
+      </div>
+      <textarea id="custom-proxies-textarea" class="custom-proxies-editor" spellcheck="false" placeholder="Вставьте ссылки прокси по одной на строку..."></textarea>
+      <div class="action-row">
+        <button id="btn-custom-px-save" class="bracket-btn cyan">[ Сохранить и выбрать источником ]</button>
+        <button id="btn-custom-px-import" class="bracket-btn">[ Импорт из файла... ]</button>
+        <button id="btn-custom-px-url-mode" class="bracket-btn">[ Вернуть URL-подписку ]</button>
+      </div>
+    </section>
+
+    <!-- Screen 11: CookHook Settings (YouTube only) -->
+    <section id="screen-settings-cookhook" class="screen-view">
+      <div class="section-title cyan-text">Авторизация и cookie YouTube (CookHook)</div>
+
+      <div class="terminal-status-box">
+        <div class="status-line">
+          <span class="status-key">Статус кук YouTube:</span>
+          <span id="ck-status-yt" class="badge white">NONE</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Закрепленный браузер:</span>
+          <span id="ck-status-pinned" class="white-text">Не выбран (авто-поиск)</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Отладочный порт CDP:</span>
+          <span id="ck-status-cdp" class="dim-text">Не активен</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Активная сессия:</span>
+          <span id="ck-status-session" class="dim-text">0 кук</span>
+        </div>
+      </div>
+
+      <div class="settings-list">
+        <div class="setting-row clickable" id="row-ck-extract">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14"/><path d="M12 8v2.2"/><path d="M14 8v1.6"/></svg><span class="cyan-text">[1]</span> Собрать куки YouTube:</span>
+          <span class="cyan-text">Авто-сбор из браузера</span>
+        </div>
+        <div class="setting-row clickable" id="row-ck-choose-browser">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1"/><path d="M2 5.5h12"/></svg><span class="cyan-text">[2]</span> Выбрать браузер / профиль:</span>
+          <span class="dim-text">Выбор и закрепление</span>
+        </div>
+        <div class="setting-row clickable" id="row-ck-shortcuts">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10l4-4"/><path d="M6.5 6H10v3.5"/><rect x="2" y="2" width="12" height="12" rx="1.5"/></svg><span class="cyan-text">[3]</span> Менеджер ярлыков:</span>
+          <span class="cyan-text">Патчинг CDP портов</span>
+        </div>
+        <div class="setting-row clickable" id="row-ck-account">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.5c.8-2.5 2.5-3.5 5-3.5s4.2 1 5 3.5"/></svg><span class="cyan-text">[4]</span> Данные аккаунта YouTube:</span>
+          <span class="dim-text">Просмотр профиля</span>
+        </div>
+        <div class="setting-row clickable" id="row-ck-export">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10V2.5"/><path d="M5 5.5L8 2.5l3 3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[5]</span> Экспорт cookies.txt:</span>
+          <span class="dim-text">Сохранить на диск</span>
+        </div>
+      </div>
+
+      <div class="cookhook-bottom-split">
+        <div id="cookhook-live-log-box" class="terminal-log-box">
+          <div class="terminal-log-title dim-text">Журнал CookHook:</div>
+          <div id="cookhook-log-items" class="terminal-log-content">
+            <div class="log-item dim-text">[IDLE] Ожидание команды...</div>
+          </div>
+        </div>
+
+        <div id="cookhook-account-card" class="account-card-box hidden">
+          <div class="account-card-header">
+            <span class="account-card-platform-title cyan-text">YOUTUBE</span>
+            <button id="btn-account-card-close" class="btn-card-close" title="Закрыть">×</button>
+          </div>
+          <div id="ck-account-loading" class="account-card-loading hidden">
+            <span class="cyan-text">[ Загрузка профиля... ]</span>
+          </div>
+          <div id="ck-account-body" class="account-card-content">
+            <div class="account-card-user-row">
+              <div class="account-avatar-wrapper">
+                <img id="ck-account-avatar-img" class="account-avatar-img hidden" src="" alt="avatar" />
+                <span id="ck-account-avatar-placeholder" class="account-avatar-placeholder">YT</span>
+              </div>
+              <div class="account-details">
+                <div class="account-name-row">
+                  <span id="ck-account-name" class="account-name">-</span>
+                  <span id="ck-account-badge-premium" class="badge-premium hidden">PREMIUM</span>
+                </div>
+                <div id="ck-account-handle" class="account-subtext"></div>
+                <div id="ck-account-email" class="account-subtext"></div>
+              </div>
+            </div>
+            <div class="account-stats-col">
+              <div class="stat-line">Кук YT: <b id="ck-account-cookies-count" class="white-text">0</b></div>
+              <div class="stat-line">Истекает: <b id="ck-account-expiry" class="white-text">-</b></div>
+              <div class="stat-line">Источник: <b id="ck-account-source" class="white-text">-</b></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="action-row" id="cookhook-retry-row">
+        <button id="btn-ck-retry-restart" class="bracket-btn yellow hidden">[ Перезапустить браузер и собрать ]</button>
+      </div>
+    </section>
+
+    <!-- Screen 12: Shortcuts & Registry URL Manager -->
+    <section id="screen-settings-shortcuts" class="screen-view">
+      <div class="section-title cyan-text">Менеджер ярлыков и URL-реестра (CDP)</div>
+      <div class="dim-text" style="margin-bottom: 8px;">Кликните для патча / восстановления (бэкап в реестре, обратный junction User Data Real):</div>
+      <div id="shortcuts-list-container" class="scrollable-selection-list"></div>
+      <div class="action-row">
+        <button id="btn-shortcuts-patch-all" class="bracket-btn cyan">[A] Пропатчить все</button>
+        <button id="btn-shortcuts-restore-all" class="bracket-btn">[R] Восстановить все</button>
+      </div>
+    </section>
+
+    <!-- Screen 13: Browser Profiles -->
+    <section id="screen-settings-browsers" class="screen-view">
+      <div class="section-title cyan-text">Выбор и закрепление браузера</div>
+      <div class="dim-text" style="margin-bottom: 8px;">Выберите профиль для сбора кук YouTube:</div>
+      <div id="browsers-list-container" class="scrollable-selection-list"></div>
+      <div class="action-row">
+        <button id="btn-browsers-rescan" class="bracket-btn cyan">[R] Пересканировать</button>
+        <button id="btn-browsers-unpin" class="bracket-btn">[Сбросить (Авто-поиск)]</button>
+      </div>
+    </section>
+
+    <!-- Screen 14: Windows Integration -->
+    <section id="screen-settings-winint" class="screen-view">
+      <div class="section-title cyan-text">Интеграция с Windows</div>
+      <div class="terminal-status-box">
+        <div class="status-line">
+          <span class="status-key">Режим запуска:</span>
+          <span id="winint-mode-label" class="cyan-text">Python</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Точка входа:</span>
+          <span id="winint-target-file" class="dim-text">main.py</span>
+        </div>
+      </div>
+
+      <div class="settings-list">
+        <div class="setting-row clickable" id="row-win-autostart">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v5"/><path d="M4.8 4.2a5.5 5.5 0 1 0 6.4 0"/></svg><span class="cyan-text">[1]</span> Автозагрузка при старте Windows (--daemon):</span>
+          <button id="btn-win-autostart" class="bracket-toggle">[ ВЫКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-win-ctx">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="1"/><path d="M5 6h6M5 8.5h6M5 11h4"/></svg><span class="cyan-text">[2]</span> Контекстное меню Проводника:</span>
+          <button id="btn-win-ctx" class="bracket-toggle">[ ВЫКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-win-startmenu">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span class="cyan-text">[3]</span> Меню Пуск / Поиск Windows (shell:programs):</span>
+          <button id="btn-win-startmenu" class="bracket-toggle">[ ВЫКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-win-shortcut">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="9" rx="1"/><path d="M5.5 14h5"/><path d="M8 11.5V14"/></svg><span class="cyan-text">[4]</span> Создать ярлык на Рабочем столе:</span>
+          <span class="cyan-text">[ Создать .lnk ]</span>
+        </div>
+        <div class="settings-danger-divider"></div>
+        <div class="setting-row clickable danger-row" id="row-win-full-reset">
+          <span class="setting-key"><svg class="ui-icon row-icon danger-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10"/><path d="M6 4.5V3h4v1.5"/><path d="M4.5 4.5l.6 8.5h5.8l.6-8.5"/><path d="M6.8 7.2v3.8M9.2 7.2v3.8"/></svg><span class="red-text">[5]</span> Полный сброс настроек и хвостов:</span>
+          <span class="red-text">[ Сбросить всё ]</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 15: yt-dlp Core & Self-Updater -->
+    <section id="screen-settings-ytdlp" class="screen-view">
+      <div class="section-title cyan-text">Ядро yt-dlp и солвер EJS</div>
+
+      <div class="terminal-status-box">
+        <div class="status-line">
+          <span class="status-key">Активная версия:</span>
+          <span id="ytdlp-status-active" class="cyan-text">-</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Солвер YouTube (EJS):</span>
+          <span id="ytdlp-status-ejs" class="white-text">-</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Последняя на PyPI:</span>
+          <span id="ytdlp-status-latest" class="dim-text">—</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Последняя проверка:</span>
+          <span id="ytdlp-status-checked" class="dim-text">Не проверялась</span>
+        </div>
+        <div id="ytdlp-restart-note" class="sync-banner cyan-text hidden">
+          [i] Новая версия применится автоматически при следующем открытии окна.
+        </div>
+        <div id="ytdlp-update-indicator" class="sync-banner yellow-text hidden">
+          [~] Проверка и обновление yt-dlp...
+        </div>
+      </div>
+
+      <div class="settings-list">
+        <div class="setting-row clickable" id="row-ytdlp-auto">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.4"/></svg><span class="cyan-text">[1]</span> Автообновление при простое (раз в 24ч):</span>
+          <button id="btn-ytdlp-auto" class="bracket-toggle">[ ВКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-ytdlp-check">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span class="cyan-text">[2]</span> Проверить обновления:</span>
+          <span class="cyan-text">Запросить PyPI</span>
+        </div>
+        <div class="setting-row clickable" id="row-ytdlp-update">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[3]</span> Обновить yt-dlp сейчас:</span>
+          <span id="val-ytdlp-update-action" class="green-text">Скачать и проверить</span>
+        </div>
+        <div class="setting-row clickable hidden" id="row-ytdlp-rollback">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5H10.5a3 3 0 1 1 0 6H6"/><path d="M6.5 4L4 6.5 6.5 9"/></svg><span class="yellow-text">[4]</span> Откатить к встроенной версии:</span>
+          <span id="val-ytdlp-bundled" class="dim-text">-</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 16: App Self-Updater (GitHub Releases) -->
+    <section id="screen-settings-appupdate" class="screen-view">
+      <div class="section-title cyan-text">Обновление программы (GitHub Releases)</div>
+
+      <div class="terminal-status-box">
+        <div class="status-line">
+          <span class="status-key">Текущая версия:</span>
+          <span id="appupd-status-current" class="cyan-text">-</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Последний релиз:</span>
+          <span id="appupd-status-latest" class="dim-text">—</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Последняя проверка:</span>
+          <span id="appupd-status-checked" class="dim-text">Не проверялась</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Репозиторий:</span>
+          <span id="appupd-status-repo" class="dim-text">mxmxuppp/yt-dlp-wrapper-v2</span>
+        </div>
+        <div id="appupd-dev-note" class="sync-banner yellow-text hidden">
+          [!] Обнаружен .git (dev-режим) — автозамена файлов отключена.
+        </div>
+        <div id="appupd-indicator" class="sync-banner yellow-text hidden">
+          [~] Проверка обновлений программы...
+        </div>
+      </div>
+
+      <div class="settings-list">
+        <div class="setting-row clickable" id="row-appupd-auto">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.4"/></svg><span class="cyan-text">[1]</span> Автообновление в фоне (раз в 6ч):</span>
+          <button id="btn-appupd-auto" class="bracket-toggle">[ ВКЛ ]</button>
+        </div>
+        <div class="setting-row clickable" id="row-appupd-check">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span class="cyan-text">[2]</span> Проверить обновления:</span>
+          <span class="cyan-text">Запросить GitHub</span>
+        </div>
+        <div class="setting-row clickable" id="row-appupd-update">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[3]</span> Обновить программу сейчас:</span>
+          <span id="val-appupd-action" class="green-text">Скачать и перезапустить</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Inline TUI Text Prompt Modal -->
+    <div id="tui-prompt-overlay" class="tui-modal-overlay hidden">
+      <div class="tui-modal-box">
+        <div class="tui-modal-header" id="tui-prompt-title">ВВОД ЗНАЧЕНИЯ</div>
+        <div class="tui-modal-body">
+          <div id="tui-prompt-hint" class="dim-text" style="margin-bottom: 8px;">Введите значение:</div>
+          <div class="prompt-line">
+            <span class="prompt-arrow">&gt;</span>
+            <input type="text" id="tui-prompt-input" autocomplete="off" spellcheck="false" />
+          </div>
+        </div>
+        <div class="tui-modal-actions">
+          <button id="btn-tui-prompt-ok" class="bracket-btn cyan">[ Сохранить (Enter) ]</button>
+          <button id="btn-tui-prompt-reset" class="bracket-btn yellow hidden">[ Сбросить (D) ]</button>
+          <button id="btn-tui-prompt-cancel" class="bracket-btn">[ Отмена (Esc) ]</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Inline TUI Confirm Modal (Active Download Guard) -->
+    <div id="tui-confirm-overlay" class="tui-modal-overlay hidden">
+      <div class="tui-modal-box">
+        <div class="tui-modal-header" id="tui-confirm-title">ПОДТВЕРЖДЕНИЕ</div>
+        <div class="tui-modal-body">
+          <div id="tui-confirm-msg" class="white-text">Идет активная загрузка. Отменить ее и начать новую?</div>
+        </div>
+        <div class="tui-modal-actions">
+          <button id="btn-tui-confirm-yes" class="bracket-btn red">[ Отменить и начать новую ]</button>
+          <button id="btn-tui-confirm-no" class="bracket-btn cyan">[ Вернуться к текущей (Esc) ]</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,407 @@
+# -*- coding: utf-8 -*-
+"""Tests for ScraperPipeline cooperative cancellation, WebBridge, and UI arg parsing."""
+
+from __future__ import annotations
+
+import time
+import threading
+import pytest
+
+from core.registry_store import RegistryStore
+from scraper.pipeline import ScraperPipeline
+from scraper.cache import MetadataCache
+from scraper.models import Platform, MediaMetadata, clean_ytm_author
+from scraper.ytdlp_fallback import YtdlpFallback
+from downloader.engine import RobustYoutubeDL
+from ui.bridge import WebBridge
+from ui.daemon_client import DaemonClient
+from ui.window import parse_ui_args
+
+
+class TestScraperPipeline:
+    def test_detect_platform_youtube_only(self):
+        pipe = ScraperPipeline(cache=MetadataCache())
+        try:
+            assert pipe.detect_platform("https://www.youtube.com/watch?v=abc") == Platform.YOUTUBE
+            assert pipe.detect_platform("https://youtu.be/abc") == Platform.YOUTUBE
+            assert pipe.detect_platform("https://music.youtube.com/watch?v=abc") == Platform.YOUTUBE_MUSIC
+            assert pipe.detect_platform("https://www.instagram.com/reel/123/") == Platform.OTHER
+        finally:
+            pipe.close()
+
+    def test_cooperative_cancel_returns_quickly(self, monkeypatch):
+        pipe = ScraperPipeline(cache=MetadataCache())
+
+        def slow_scrape(*args, **kwargs):
+            time.sleep(3.0)
+            return MediaMetadata(id="slow", title="Slow", webpage_url="https://www.youtube.com/watch?v=slow")
+
+        monkeypatch.setattr(pipe.youtube_scraper, "scrape", slow_scrape)
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", slow_scrape)
+        monkeypatch.setattr(pipe, "is_direct_allowed", lambda svc: True)
+
+        cancel_ev = threading.Event()
+        threading.Timer(0.12, cancel_ev.set).start()
+
+        t0 = time.time()
+        try:
+            res = pipe.scrape(
+                "https://www.youtube.com/watch?v=slow1234567",
+                use_cache=False,
+                cancel_event=cancel_ev,
+            )
+        finally:
+            pipe.close()
+
+        elapsed = time.time() - t0
+        assert res.success is False
+        assert res.error_code == "CANCELLED"
+        assert elapsed < 0.8
+
+    def test_rotates_via_safehop_instead_of_settling_for_360p_stub(self, monkeypatch):
+        from scraper.models import StreamFormat
+
+        class FakeProxyManager:
+            def __init__(self):
+                self.http_proxy_url = "http://127.0.0.1:12211"
+                self.current_country = "KR"
+                self.current_node_tag = "node-kr-flagged"
+                self.rotations = 0
+
+            def is_direct_allowed(self, svc):
+                return False
+
+            def ensure_running(self):
+                return True
+
+            def rotate_safe_region(self):
+                self.rotations += 1
+                self.current_country = "NL"
+                self.current_node_tag = f"node-nl-{self.rotations}"
+                return "NL"
+
+        pm = FakeProxyManager()
+        pipe = ScraperPipeline(proxy_manager=pm, cache=MetadataCache(), max_retries=2)
+
+        def fake_scrape(url, session=None, proxy_url=None, timeout=6.0, client_profile=None):
+            if pm.rotations == 0:
+                # Initial flagged proxy only returns 1 progressive 360p SABR fallback
+                return MediaMetadata(
+                    id="vid12345678",
+                    title="Degraded",
+                    formats=[StreamFormat(format_id="18", url="https://ex/18", height=360, has_video=True, has_audio=True)],
+                )
+            # After Safe-Hop rotation, VISIONOS returns full adaptive streams
+            return MediaMetadata(
+                id="vid12345678",
+                title="Full 2K",
+                formats=[
+                    StreamFormat(format_id="308", url="https://ex/308", height=1440, has_video=True, has_audio=False),
+                    StreamFormat(format_id="251", url="https://ex/251", has_video=False, has_audio=True),
+                ],
+            )
+
+        monkeypatch.setattr(pipe.youtube_scraper, "scrape", fake_scrape)
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ytdlp failed")))
+
+        try:
+            res = pipe.scrape("https://www.youtube.com/watch?v=vid12345678", use_cache=False)
+        finally:
+            pipe.close()
+
+        assert res.success is True
+        assert pm.rotations == 1
+        assert res.data is not None
+        assert res.data.has_rich_formats is True
+        assert any(f.height == 1440 for f in res.data.formats)
+
+    def test_degraded_360p_returned_only_after_safehop_exhausted_and_not_cached(self, monkeypatch):
+        from scraper.models import StreamFormat
+
+        class FakeProxyManager:
+            def __init__(self):
+                self.http_proxy_url = "http://127.0.0.1:12211"
+                self.current_country = "KR"
+                self.current_node_tag = "node-1"
+                self.rotations = 0
+
+            def is_direct_allowed(self, svc):
+                return False
+
+            def ensure_running(self):
+                return True
+
+            def rotate_safe_region(self):
+                self.rotations += 1
+                return "DE"
+
+        pm = FakeProxyManager()
+        cache = MetadataCache()
+        pipe = ScraperPipeline(proxy_manager=pm, cache=cache, max_retries=2)
+        stub_meta = MediaMetadata(
+            id="only360aaaa",
+            title="Only 360p",
+            formats=[StreamFormat(format_id="18", url="https://ex/18", height=360, has_video=True, has_audio=True)],
+        )
+        monkeypatch.setattr(pipe.youtube_scraper, "scrape", lambda *a, **kw: stub_meta)
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ytdlp failed")))
+
+        url = "https://www.youtube.com/watch?v=only360aaaa"
+        try:
+            res = pipe.scrape(url, use_cache=True)
+        finally:
+            pipe.close()
+
+        assert res.success is True
+        assert pm.rotations == 2
+        assert res.data is not None
+        assert len(res.data.formats) == 1
+        assert cache.get(url) is None
+
+    def test_bridge_ignores_non_rich_daemon_cache(self, isolated_registry: RegistryStore, monkeypatch):
+        from scraper.models import StreamFormat, ScrapeResult
+
+        stub_dict = MediaMetadata(
+            id="abc12345678",
+            title="Cached 360p",
+            formats=[StreamFormat(format_id="18", url="https://ex/18", height=360, has_video=True, has_audio=True)],
+        ).to_dict()
+        rich_meta = MediaMetadata(
+            id="abc12345678",
+            title="Live 2K",
+            formats=[
+                StreamFormat(format_id="308", url="https://ex/308", height=1440, has_video=True, has_audio=False),
+                StreamFormat(format_id="251", url="https://ex/251", has_video=False, has_audio=True),
+            ],
+        )
+
+        fake_client = DaemonClient(pipe_name=r"\\.\pipe\yt_dlp_wrapper_nonexistent_test_pipe")
+        bridge = WebBridge(window=None, daemon_client=fake_client)
+        monkeypatch.setattr(fake_client, "get_metadata", lambda u: stub_dict)
+        monkeypatch.setattr(bridge._pipeline, "scrape", lambda u, **kw: ScrapeResult(success=True, data=rich_meta))
+
+        try:
+            res = bridge.scrape_url("https://www.youtube.com/watch?v=abc12345678")
+        finally:
+            bridge._pipeline.close()
+            bridge._downloader.shutdown()
+
+        assert res["success"] is True
+        assert res["summary"]["title"] == "Live 2K"
+        assert any(o["height"] == 1440 for o in res["summary"]["video_options"])
+
+
+class TestWebBridgeAndWindowArgs:
+    def test_parse_ui_args(self):
+        parsed = parse_ui_args([
+            "--ui",
+            "--url", "https://youtu.be/dQw4w9WgXcQ",
+            "--open-dir", r"C:\Temp",
+            "--mode", "audio",
+            "--shift",
+            "--settings",
+        ])
+        assert parsed["url"] == "https://youtu.be/dQw4w9WgXcQ"
+        assert parsed["dir"] == r"C:\Temp"
+        assert parsed["mode"] == "audio"
+        assert parsed["shift"] is True
+        assert parsed["open_settings"] is True
+
+    def test_bridge_settings_and_cancel_scrape(self, isolated_registry: RegistryStore):
+        # Use unreachable pipe so DaemonClient gracefully returns None without hitting production daemon
+        fake_client = DaemonClient(pipe_name=r"\\.\pipe\yt_dlp_wrapper_nonexistent_test_pipe")
+        bridge = WebBridge(window=None, daemon_client=fake_client)
+        try:
+            # Verify initial state & settings
+            post = bridge.get_postprocess_state()
+            assert "embed_thumbnail" in post
+            assert "sub_langs" in post
+
+            updated = bridge.toggle_postprocess_setting("download_subs")
+            assert updated["download_subs"] is True
+
+            dl_set = bridge.get_download_settings_state()
+            assert dl_set["default_video_format"] == "mp4"
+            assert dl_set["default_audio_format"] == "opus"
+
+            # Cancel active scrape increments scrape_id and sets cancel event
+            ev = threading.Event()
+            bridge._active_scrape_cancel = ev
+            prev_id = bridge._active_scrape_id
+            res = bridge.cancel_scrape()
+            assert res["success"] is True
+            assert ev.is_set() is True
+            assert bridge._active_scrape_id == prev_id + 1
+
+            # Reject Instagram URL in scrape_url
+            bad = bridge.scrape_url("https://www.instagram.com/reel/CxYz12345/")
+            assert bad["success"] is False
+
+            # Download status when idle
+            assert bridge.is_download_active() is False
+
+            # Auto-close setting cycle and direct set (0=immediate, 1..30s, 31/never=never)
+            assert dl_set["auto_close_after_download"] == "never"
+            assert bridge.cycle_auto_close_after_download()["auto_close_after_download"] == "immediate"
+            assert bridge.cycle_auto_close_after_download()["auto_close_after_download"] == "2"
+            assert bridge.set_auto_close_after_download("1")["auto_close_after_download"] == "1"
+            assert bridge.set_auto_close_after_download("17")["auto_close_after_download"] == "17"
+            assert bridge.set_auto_close_after_download("30")["auto_close_after_download"] == "30"
+            assert bridge.set_auto_close_after_download("31")["auto_close_after_download"] == "never"
+            assert bridge.set_auto_close_after_download("0")["auto_close_after_download"] == "immediate"
+            assert bridge.set_auto_close_after_download("invalid")["auto_close_after_download"] == "never"
+
+            # Post-hide callback notifies JS onWindowHidden
+            eval_calls = []
+            bridge._eval_js = lambda code: eval_calls.append(code)
+            bridge._on_window_hidden()
+            assert any("onWindowHidden" in c for c in eval_calls)
+        finally:
+            bridge._pipeline.close()
+            bridge._downloader.shutdown()
+
+
+class TestYtmTopicFilter:
+    def test_clean_ytm_author_variants(self):
+        assert clean_ytm_author("Daft Punk - Topic") == "Daft Punk"
+        assert clean_ytm_author("Кино — Topic") == "Кино"
+        assert clean_ytm_author("Artist – topic ") == "Artist"
+        assert clean_ytm_author("Regular Channel") == "Regular Channel"
+        assert clean_ytm_author("- Topic") == "- Topic"
+        assert clean_ytm_author("") == ""
+
+    def test_metadata_to_ytdlp_dict_strips_topic_only_for_ytm(self):
+        ytm_meta = MediaMetadata(
+            id="abc12345678",
+            title="Track Name",
+            author="Artist Name - Topic",
+            platform=Platform.YOUTUBE_MUSIC,
+            webpage_url="https://music.youtube.com/watch?v=abc12345678",
+        )
+        ytm_d = ytm_meta.to_ytdlp_dict()
+        assert ytm_d["artist"] == "Artist Name"
+        assert ytm_d["uploader"] == "Artist Name"
+        assert ytm_d["channel"] == "Artist Name"
+
+        yt_meta = MediaMetadata(
+            id="xyz12345678",
+            title="Video Name",
+            author="Artist Name - Topic",
+            platform=Platform.YOUTUBE,
+            webpage_url="https://www.youtube.com/watch?v=xyz12345678",
+        )
+        yt_d = yt_meta.to_ytdlp_dict()
+        assert yt_d["uploader"] == "Artist Name - Topic"
+        assert "artist" not in yt_d
+
+    def test_ytdlp_fallback_normalizes_ytm_topic_author(self):
+        fb = YtdlpFallback()
+        meta = fb._normalize_ytdlp_info(
+            {
+                "id": "abc12345678",
+                "title": "Song",
+                "uploader": "Some Band - Topic",
+                "channel": "Some Band - Topic",
+                "webpage_url": "https://music.youtube.com/watch?v=abc12345678",
+                "formats": [],
+            },
+            elapsed=10,
+            proxy_url=None,
+            original_url="https://music.youtube.com/watch?v=abc12345678",
+        )
+        assert meta.platform == Platform.YOUTUBE_MUSIC
+        assert meta.author == "Some Band"
+
+    def test_robust_ytdl_process_info_strips_topic_for_ytm(self, monkeypatch):
+        captured = {}
+        monkeypatch.setattr("yt_dlp.YoutubeDL.process_info", lambda self, info: captured.update(info) or info)
+        with RobustYoutubeDL({"quiet": True, "strip_ytm_topic": True}) as ydl:
+            ydl.process_info({
+                "id": "abc12345678",
+                "title": "Song",
+                "uploader": "Artist — Topic",
+                "channel": "Artist - Topic",
+                "artist": "Artist - Topic",
+                "artists": ["Artist - Topic", "Guest - Topic"],
+                "webpage_url": "https://music.youtube.com/watch?v=abc12345678",
+            })
+        assert captured["uploader"] == "Artist"
+        assert captured["channel"] == "Artist"
+        assert captured["artist"] == "Artist"
+        assert captured["artists"] == ["Artist", "Guest"]
+
+
+class TestAudioCodecAndSubtitlesFix:
+    def test_subtitle_languages_include_translations_and_robust_ytdl_keeps_them(self):
+        from scraper.models import SubtitleTrack
+
+        meta = MediaMetadata(
+            id="subtest1234",
+            title="Sub Test",
+            subtitles=[
+                SubtitleTrack(language="en", name="English (auto)", url="https://yt/timedtext?v=1&fmt=vtt", is_auto=True, ext="vtt", is_translation=False),
+                SubtitleTrack(language="ru", name="Russian (auto)", url="https://yt/timedtext?v=1&fmt=vtt&tlang=ru", is_auto=True, ext="vtt", is_translation=True),
+            ],
+        )
+        langs = meta.get_available_subtitle_languages()
+        assert "en" in langs
+        assert "ru" in langs
+
+        info = meta.to_ytdlp_dict()
+        assert "subtitles" not in info
+        assert "ru" in info["automatic_captions"]
+        assert "en" in info["automatic_captions"]
+
+        with RobustYoutubeDL({
+            "quiet": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["ru", "en"],
+            "subtitlesformat": "vtt/srt/best",
+        }) as ydl:
+            selected = ydl.process_subtitles("subtest1234", info.get("subtitles") or {}, info.get("automatic_captions") or {})
+
+        assert selected is not None
+        assert "ru" in selected and "&tlang=ru" in selected["ru"]["url"]
+        assert "en" in selected and "fmt=vtt" in selected["en"]["url"]
+
+    def test_ffmpeg_merger_respects_mp3_codec_for_mp4_over_opus(self, tmp_path):
+        import wave
+        from downloader.ffmpeg_worker import run_ffmpeg_isolated, shutdown_persistent_worker
+        from yt_dlp.postprocessor.ffmpeg import FFmpegMergerPP
+        from yt_dlp.utils._media_engine_embedded import in_process_get_audio_codec
+
+        try:
+            # Build minimal valid wav -> aac (m4a) to simulate video/audio merge with target mp3
+            wav = tmp_path / "tone.wav"
+            with wave.open(str(wav), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                wf.writeframes(b"\x00\x00" * 22050)
+
+            a_m4a = tmp_path / "audio.m4a"
+            rc, _, err = run_ffmpeg_isolated(["-y", "-i", str(wav), "-c:a", "aac", "-b:a", "128k", str(a_m4a)])
+            assert rc == 0, err
+
+            out_mp4 = tmp_path / "merged.mp4"
+            with RobustYoutubeDL({
+                "quiet": True,
+                "postprocessor_args": {"merger": ["-c:a", "libmp3lame", "-b:a", "320k"]},
+            }) as ydl:
+                pp = FFmpegMergerPP(ydl)
+                info = {
+                    "filepath": str(out_mp4),
+                    "ext": "mp4",
+                    "__files_to_merge": [str(a_m4a)],
+                    "requested_formats": [
+                        {"filepath": str(a_m4a), "vcodec": "none", "acodec": "mp4a.40.2", "protocol": "https"},
+                    ],
+                }
+                pp.run(info)
+
+            assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+            assert info.get("__audio_transcoded") is True
+            assert in_process_get_audio_codec(out_mp4) == "mp3"
+        finally:
+            shutdown_persistent_worker()
