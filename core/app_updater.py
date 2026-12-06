@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -64,6 +65,78 @@ class AppRelease:
 
 def get_latest_release_api_url(owner: str = GITHUB_OWNER, repo: str = GITHUB_REPO) -> str:
     return f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+
+
+def get_latest_release_web_url(owner: str = GITHUB_OWNER, repo: str = GITHUB_REPO) -> str:
+    return f"https://github.com/{owner}/{repo}/releases/latest"
+
+
+def fetch_latest_release_via_web_redirect(
+    owner: str = GITHUB_OWNER,
+    repo: str = GITHUB_REPO,
+    proxy_url: Optional[str] = None,
+    timeout: float = 20.0,
+) -> Optional[AppRelease]:
+    """
+    Resolves the latest GitHub release tag via https://github.com/<owner>/<repo>/releases/latest
+    HTTP redirect. Avoids api.github.com 60 req/hr unauthenticated IP rate limits completely.
+    Returns None when the repository has no published releases yet.
+    """
+    web_url = get_latest_release_web_url(owner=owner, repo=repo)
+    req_headers = {"User-Agent": f"yt-dlp-wrapper/{APP_VERSION}"}
+    attempts: List[Optional[str]] = [proxy_url, None] if proxy_url else [None]
+    last_err: Optional[Exception] = None
+    final_url = ""
+
+    for px in attempts:
+        try:
+            opener = _build_opener(px)
+            req = urllib.request.Request(web_url, headers=req_headers, method="HEAD")
+            with opener.open(req, timeout=timeout) as resp:
+                final_url = str(resp.geturl() or "")
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code == 405:
+                try:
+                    opener = _build_opener(px)
+                    req = urllib.request.Request(web_url, headers=req_headers)
+                    with opener.open(req, timeout=timeout) as resp:
+                        final_url = str(resp.geturl() or "")
+                    break
+                except Exception as e2:
+                    last_err = e2
+                    continue
+            last_err = e
+        except Exception as e:
+            last_err = e
+
+    if not final_url:
+        if last_err is not None:
+            raise last_err
+        return None
+
+    m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+    if not m:
+        return None
+
+    tag = urllib.parse.unquote(m.group(1)).strip()
+    version = normalize_app_version(tag)
+    if not version:
+        return None
+
+    base_dl = f"https://github.com/{owner}/{repo}/releases/download/{urllib.parse.quote(tag, safe='')}"
+    return AppRelease(
+        version=version,
+        tag_name=tag,
+        asset_name=PORTABLE_ASSET_NAME,
+        download_url=f"{base_dl}/{PORTABLE_ASSET_NAME}",
+        size=0,
+        sha256="",
+        checksum_url=f"{base_dl}/{CHECKSUM_ASSET_NAME}",
+        html_url=final_url,
+    )
 
 
 def normalize_app_version(version_str: str) -> str:
@@ -243,28 +316,48 @@ def check_for_app_update(
     store: Optional[RegistryStore] = None,
     api_url: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Queries GitHub Releases API for the latest portable release."""
+    """Queries GitHub Releases for the latest portable release (rate-limit-free web redirect first)."""
     reg = store or get_registry_store()
-    url = api_url or get_latest_release_api_url()
     release: Optional[AppRelease] = None
 
-    try:
-        raw = _http_get_bytes(url, proxy_url=proxy_url, timeout=20.0)
-        payload = json.loads(raw.decode("utf-8", errors="replace"))
-        release = parse_github_release(payload)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            # No published release yet on GitHub
-            now_ts = int(time.time())
-            reg.set_int("Settings", "AppLastCheckTs", now_ts)
-            reg.set_str("Settings", "AppLatestVersion", "")
-            return {
-                "update_available": False,
-                "release": None,
-                "no_releases": True,
-                "state": get_app_update_state(store=reg),
-            }
-        raise
+    if api_url:
+        try:
+            raw = _http_get_bytes(api_url, proxy_url=proxy_url, timeout=20.0)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+            release = parse_github_release(payload)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                now_ts = int(time.time())
+                reg.set_int("Settings", "AppLastCheckTs", now_ts)
+                reg.set_str("Settings", "AppLatestVersion", "")
+                return {
+                    "update_available": False,
+                    "release": None,
+                    "no_releases": True,
+                    "state": get_app_update_state(store=reg),
+                }
+            raise
+    else:
+        try:
+            release = fetch_latest_release_via_web_redirect(proxy_url=proxy_url)
+        except Exception as web_err:
+            logger.debug("Web redirect check failed, falling back to GitHub API: %s", web_err)
+            try:
+                raw = _http_get_bytes(get_latest_release_api_url(), proxy_url=proxy_url, timeout=20.0)
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+                release = parse_github_release(payload)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    now_ts = int(time.time())
+                    reg.set_int("Settings", "AppLastCheckTs", now_ts)
+                    reg.set_str("Settings", "AppLatestVersion", "")
+                    return {
+                        "update_available": False,
+                        "release": None,
+                        "no_releases": True,
+                        "state": get_app_update_state(store=reg),
+                    }
+                raise web_err from e
 
     now_ts = int(time.time())
     reg.set_int("Settings", "AppLastCheckTs", now_ts)
@@ -286,6 +379,8 @@ def check_for_app_update(
                 )
             except Exception as e:
                 logger.debug("Не удалось загрузить файл контрольной суммы: %s", e)
+    else:
+        reg.set_str("Settings", "AppLatestVersion", "")
 
     st = get_app_update_state(store=reg)
     return {

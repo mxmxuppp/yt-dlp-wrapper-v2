@@ -101,11 +101,37 @@ class TestAppUpdater:
 
         monkeypatch.setattr(upd, "_http_get_bytes", _fake_get)
         try:
-            res = upd.check_for_app_update(store=store)
+            res = upd.check_for_app_update(store=store, api_url="https://api.github.com/test")
             assert res["update_available"] is False
             assert res["no_releases"] is True
             assert res["release"] is None
             assert res["state"]["last_check_ts"] > 0
+        finally:
+            store.delete_root_tree(force=True)
+
+    def test_check_for_app_update_via_web_redirect(self, monkeypatch):
+        store = _make_isolated_store("appupd_web")
+        fake_sha = "b" * 64
+
+        class _FakeHeadResp:
+            def geturl(self):
+                return "https://github.com/mxmxuppp/yt-dlp-wrapper-v2/releases/tag/v9.8.7"
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+
+        class _FakeOpener:
+            def open(self, req, timeout=20.0):
+                return _FakeHeadResp()
+
+        monkeypatch.setattr(upd, "_build_opener", lambda px=None: _FakeOpener())
+        monkeypatch.setattr(upd, "_http_get_bytes", lambda *a, **k: f"{fake_sha}  {PORTABLE_ASSET_NAME}\n".encode("utf-8"))
+        try:
+            res = upd.check_for_app_update(store=store)
+            assert res["update_available"] is True
+            assert res["no_releases"] is False
+            assert res["release"].version == "9.8.7"
+            assert res["release"].sha256 == fake_sha
+            assert res["release"].download_url.endswith(f"/releases/download/v9.8.7/{PORTABLE_ASSET_NAME}")
         finally:
             store.delete_root_tree(force=True)
 
@@ -172,13 +198,13 @@ class TestAppUpdater:
 
         try:
             # 1. Refuses overwrite when .git is present
-            res_dev = upd.prepare_app_update(store=store)
+            res_dev = upd.prepare_app_update(store=store, api_url="https://api.github.com/test")
             assert res_dev["success"] is False
             assert ".git" in res_dev["error"]
 
             # 2. Removing .git allows staging full portable update
             (fake_root / ".git").rmdir()
-            res_ok = upd.prepare_app_update(store=store)
+            res_ok = upd.prepare_app_update(store=store, api_url="https://api.github.com/test")
             assert res_ok["success"] is True
             assert res_ok["ready_to_apply"] is True
             assert res_ok["version"] == "9.9.9"
