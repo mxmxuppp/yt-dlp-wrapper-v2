@@ -1,6 +1,6 @@
 # Python bytecode & caches
 __pycache__/
-*.py[cod]
+*.py[co]
 *$py.class
 .pytest_cache/
 .mypy_cache/
