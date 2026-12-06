@@ -45,6 +45,7 @@ if sys.platform == "win32":
         "--uninstall-start-menu",
         "--install-all",
         "--uninstall-all",
+        "--install-local",
         "--status-integration",
         "--create-shortcut",
         "-h",
@@ -129,6 +130,7 @@ def _handle_integration_cli(args: list[str]) -> bool:
         "--install-autostart", "--uninstall-autostart",
         "--install-start-menu", "--uninstall-start-menu",
         "--install-all", "--uninstall-all",
+        "--install-local",
         "--create-shortcut", "--status-integration",
     }
     if not any(a in integration_flags for a in args):
@@ -140,8 +142,16 @@ def _handle_integration_cli(args: list[str]) -> bool:
         set_autostart,
         set_start_menu_shortcut,
         create_desktop_shortcut,
+        install_to_local_appdata,
         get_integration_info,
     )
+
+    if "--install-local" in args:
+        try:
+            res = install_to_local_appdata()
+            print(f"[Установка в LocalAppData] OK: {res['install_dir']}")
+        except Exception as e:
+            print(f"[Установка в LocalAppData] ОШИБКА: {e}")
 
     if "--install-menu" in args or "--install-all" in args:
         ok = set_context_menu(True)
@@ -186,6 +196,8 @@ def _handle_integration_cli(args: list[str]) -> bool:
         print(f"  Автозагрузка:     {'ВКЛ' if info['autostart_enabled'] else 'ВЫКЛ'} ({info['autostart_command'] or 'нет'})")
         print(f"  Контекстное меню: {'ВКЛ' if info['context_menu_enabled'] else 'ВЫКЛ'} ({info['context_menu_command'] or 'нет'})")
         print(f"  Меню Пуск (Поиск): {'ВКЛ' if info['start_menu_enabled'] else 'ВЫКЛ'} ({info['start_menu_path']})")
+        loc_lbl = "Установлена и запущена" if info.get("running_from_local_appdata") else ("Установлена" if info.get("installed_in_local_appdata") else "Не установлена")
+        print(f"  LocalAppData:     {loc_lbl} ({info.get('local_install_dir')})")
 
     return True
 
@@ -213,7 +225,7 @@ def main() -> None:
             "  --install-menu / --uninstall-menu\n"
             "  --install-autostart / --uninstall-autostart\n"
             "  --install-start-menu / --uninstall-start-menu\n"
-            "  --install-all / --uninstall-all\n"
+            "  --install-all / --uninstall-all / --install-local\n"
             "  --create-shortcut / --status-integration\n"
         )
         return

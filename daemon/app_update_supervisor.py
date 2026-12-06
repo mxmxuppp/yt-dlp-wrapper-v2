@@ -2,7 +2,7 @@
 """
 daemon/app_update_supervisor.py
 Full-automatic background supervisor for self-updating yt-dlp-wrapper v2 from GitHub Releases:
-- Checks periodically (every 6h) when AppAutoUpdate is enabled, 0 active downloads, and not in a .git dev checkout.
+- Checks periodically (every 1h) when AppAutoUpdate is enabled, 0 active downloads, and not in a .git dev checkout.
 - Downloads and verifies full portable.zip in background.
 - Applies and restarts automatically as soon as 0 active downloads are running (never interrupts an active download).
 - Also serves on-demand UI check/update/toggle commands thread-safely.
@@ -28,8 +28,8 @@ from core.registry_store import RegistryStore, get_registry_store
 
 logger = logging.getLogger("daemon.app_update_supervisor")
 
-APP_CHECK_INTERVAL = 6 * 3600  # 6 hours
-APP_RETRY_BACKOFF = 3600       # 1 hour retry backoff after transient failure
+APP_CHECK_INTERVAL = 3600      # 1 hour (fast hotfix pickup)
+APP_RETRY_BACKOFF = 15 * 60    # 15 min retry backoff after transient failure
 
 
 class AppUpdateSupervisor:

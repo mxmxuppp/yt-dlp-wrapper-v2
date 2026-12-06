@@ -10,14 +10,18 @@ Pure-Python Windows integration (HKCU only, no admin required):
 from __future__ import annotations
 
 import os
+import shutil
+import stat
 import sys
 import time
+import uuid
 import logging
 import subprocess
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any
 
-from core.paths import get_project_root
+from core.paths import get_project_root, get_local_install_dir, get_app_tmp_dir
+from core.version import APP_VERSION
 
 logger = logging.getLogger("system.windows_integration")
 
@@ -33,28 +37,35 @@ APP_USER_MODEL_ID = "yt_dlp_wrapper.v2.app"
 MENU_TEXT = "Открыть в yt-dlp-wrapper"
 
 
-def get_target_silent_executable() -> Path:
+def get_target_silent_executable(app_root: Optional[Path] = None) -> Path:
+    if app_root is not None:
+        base = Path(app_root).resolve()
+        for cand in (base / "runtime" / "pythonw.exe", base / "runtime" / "python.exe"):
+            if cand.is_file():
+                return cand
     exe = Path(sys.executable).resolve()
     pw = exe.with_name("pythonw.exe")
     return pw if pw.exists() else exe
 
 
-def get_main_py_path() -> Path:
-    return (get_project_root() / "main.py").resolve()
+def get_main_py_path(app_root: Optional[Path] = None) -> Path:
+    base = Path(app_root).resolve() if app_root is not None else get_project_root()
+    return (base / "main.py").resolve()
 
 
-def get_icon_path() -> Optional[Path]:
-    ico = get_project_root() / "ico" / "icon.ico"
+def get_icon_path(app_root: Optional[Path] = None) -> Optional[Path]:
+    base = Path(app_root).resolve() if app_root is not None else get_project_root()
+    ico = base / "ico" / "icon.ico"
     return ico.resolve() if ico.exists() else None
 
 
-def get_autostart_command() -> str:
-    return f'"{get_target_silent_executable()}" "{get_main_py_path()}" --daemon'
+def get_autostart_command(app_root: Optional[Path] = None) -> str:
+    return f'"{get_target_silent_executable(app_root)}" "{get_main_py_path(app_root)}" --daemon'
 
 
-def get_context_menu_command(is_background: bool = False) -> str:
+def get_context_menu_command(is_background: bool = False, app_root: Optional[Path] = None) -> str:
     param = "%V" if is_background else "%1"
-    return f'"{get_target_silent_executable()}" "{get_main_py_path()}" --open-dir "{param}"'
+    return f'"{get_target_silent_executable(app_root)}" "{get_main_py_path(app_root)}" --open-dir "{param}"'
 
 
 def _delete_reg_key_tree(root: Any, subkey: str) -> bool:
@@ -97,13 +108,13 @@ def is_autostart_enabled() -> bool:
     return str(get_main_py_path()).lower() in cmd.lower()
 
 
-def set_autostart(enable: bool) -> bool:
+def set_autostart(enable: bool, app_root: Optional[Path] = None) -> bool:
     if sys.platform != "win32":
         return False
     try:
         import winreg
         if enable:
-            cmd = get_autostart_command()
+            cmd = get_autostart_command(app_root=app_root)
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_RUN_KEY) as key:
                 winreg.SetValueEx(key, REG_RUN_NAME, 0, winreg.REG_SZ, cmd)
             logger.info("Автозагрузка включена: %s", cmd)
@@ -142,15 +153,15 @@ def is_context_menu_enabled() -> bool:
     return str(get_main_py_path()).lower() in cmd.lower()
 
 
-def set_context_menu(enable: bool) -> bool:
+def set_context_menu(enable: bool, app_root: Optional[Path] = None) -> bool:
     if sys.platform != "win32":
         return False
     try:
         import winreg
         if enable:
-            cmd_bg = get_context_menu_command(is_background=True)
-            cmd_dir = get_context_menu_command(is_background=False)
-            ico = get_icon_path()
+            cmd_bg = get_context_menu_command(is_background=True, app_root=app_root)
+            cmd_dir = get_context_menu_command(is_background=False, app_root=app_root)
+            ico = get_icon_path(app_root=app_root)
             icon_str = str(ico) if ico else ""
             for reg_path, cmd in (
                 (REG_SHELL_BG, cmd_bg),
@@ -176,14 +187,18 @@ def set_context_menu(enable: bool) -> bool:
         return False
 
 
-def _create_lnk_shortcut(shortcut_file: Path, description: str = "yt-dlp-wrapper") -> bool:
+def _create_lnk_shortcut(
+    shortcut_file: Path,
+    description: str = "yt-dlp-wrapper",
+    app_root: Optional[Path] = None,
+) -> bool:
     if sys.platform != "win32":
         return False
     shortcut_file.parent.mkdir(parents=True, exist_ok=True)
-    silent_py = get_target_silent_executable()
-    main_py = get_main_py_path()
-    ico = get_icon_path()
-    work_dir = get_project_root().resolve()
+    silent_py = get_target_silent_executable(app_root=app_root)
+    main_py = get_main_py_path(app_root=app_root)
+    ico = get_icon_path(app_root=app_root)
+    work_dir = (Path(app_root).resolve() if app_root is not None else get_project_root().resolve())
     temp_lnk = shortcut_file.parent / f"ytdlp_tmp_{os.getpid()}_{time.time_ns()}.lnk"
 
     try:
@@ -226,7 +241,7 @@ def _create_lnk_shortcut(shortcut_file: Path, description: str = "yt-dlp-wrapper
     return False
 
 
-def create_desktop_shortcut(shortcut_name: str = "yt-dlp-wrapper.lnk") -> bool:
+def create_desktop_shortcut(shortcut_name: str = "yt-dlp-wrapper.lnk", app_root: Optional[Path] = None) -> bool:
     if sys.platform != "win32":
         return False
     desktop = Path.home() / "Desktop"
@@ -234,7 +249,14 @@ def create_desktop_shortcut(shortcut_name: str = "yt-dlp-wrapper.lnk") -> bool:
         desktop = Path.home() / "Рабочий стол"
         if not desktop.exists():
             return False
-    return _create_lnk_shortcut(desktop / shortcut_name)
+    return _create_lnk_shortcut(desktop / shortcut_name, app_root=app_root)
+
+
+def has_desktop_shortcut(shortcut_name: str = "yt-dlp-wrapper.lnk") -> bool:
+    for folder_name in ("Desktop", "Рабочий стол"):
+        if (Path.home() / folder_name / shortcut_name).is_file():
+            return True
+    return False
 
 
 def remove_desktop_shortcut(shortcut_name: str = "yt-dlp-wrapper.lnk") -> int:
@@ -279,7 +301,11 @@ def is_start_menu_shortcut_enabled(shortcut_name: str = "yt-dlp-wrapper.lnk") ->
         return True
 
 
-def set_start_menu_shortcut(enable: bool, shortcut_name: str = "yt-dlp-wrapper.lnk") -> bool:
+def set_start_menu_shortcut(
+    enable: bool,
+    shortcut_name: str = "yt-dlp-wrapper.lnk",
+    app_root: Optional[Path] = None,
+) -> bool:
     """
     Registers or unregisters the app in shell:programs (Start Menu -> Programs)
     and HKCU Uninstall registry so Windows Search and Listary discover yt-dlp-wrapper.
@@ -290,14 +316,18 @@ def set_start_menu_shortcut(enable: bool, shortcut_name: str = "yt-dlp-wrapper.l
     try:
         import winreg
         if enable:
-            if not _create_lnk_shortcut(lnk, description="yt-dlp-wrapper (YouTube & YouTube Music)"):
+            if not _create_lnk_shortcut(
+                lnk,
+                description="yt-dlp-wrapper (YouTube & YouTube Music)",
+                app_root=app_root,
+            ):
                 return False
-            ico = get_icon_path()
-            proj_dir = str(get_project_root().resolve())
-            uninstall_cmd = f'"{get_target_silent_executable()}" "{get_main_py_path()}" --uninstall-all'
+            ico = get_icon_path(app_root=app_root)
+            proj_dir = str((Path(app_root).resolve() if app_root is not None else get_project_root().resolve()))
+            uninstall_cmd = f'"{get_target_silent_executable(app_root=app_root)}" "{get_main_py_path(app_root=app_root)}" --uninstall-all'
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_UNINSTALL_KEY) as key:
                 winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "yt-dlp-wrapper")
-                winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, "2.0")
+                winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, APP_VERSION)
                 winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "yt-dlp-wrapper")
                 winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, proj_dir)
                 if ico:
@@ -317,9 +347,220 @@ def set_start_menu_shortcut(enable: bool, shortcut_name: str = "yt-dlp-wrapper.l
         return False
 
 
-def cleanup_local_appdata(appdata_dir: Optional[Path] = None) -> Dict[str, int]:
+_INSTALL_EXCLUDE_TOP = {
+    ".git",
+    ".gitignore",
+    ".pytest_cache",
+    "__pycache__",
+    "dist",
+    "build",
+    "tests",
+    "build_portable.py",
+    "pytest.ini",
+    "conftest.py",
+    "config.json",
+    "coo.json",
+    "proxy.json",
+    "proxy.txt",
+    "working_proxies.json",
+    "shortcuts_backup.json",
+    "pechenki",
+}
+
+_INSTALL_EXCLUDE_NAMES = {"__pycache__", ".pytest_cache", ".DS_Store", "Thumbs.db"}
+
+
+def _install_ignore_copy(_dir: str, names: list[str]) -> set[str]:
+    return {
+        n for n in names
+        if n in _INSTALL_EXCLUDE_NAMES or n.endswith((".pyc", ".pyo"))
+    }
+
+
+def _handle_rm_readonly(func: Any, path: str, _exc: Any) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def is_installed_in_local_appdata(install_dir: Optional[Path] = None) -> bool:
+    target = Path(install_dir) if install_dir is not None else get_local_install_dir()
+    return (target / "main.py").is_file()
+
+
+def is_running_from_local_appdata(install_dir: Optional[Path] = None) -> bool:
+    target = (Path(install_dir) if install_dir is not None else get_local_install_dir()).resolve()
+    current = get_project_root().resolve()
+    if sys.platform == "win32":
+        return str(current).lower() == str(target).lower()
+    return current == target
+
+
+def install_to_local_appdata(
+    source_dir: Optional[Path] = None,
+    install_dir: Optional[Path] = None,
+    update_integrations: bool = True,
+) -> Dict[str, Any]:
+    """
+    Installs yt-dlp-wrapper into %LOCALAPPDATA%\\yt-dlp-wrapper\\app (including embedded runtime/
+    when present), writes yt-dlp-wrapper.vbs, and updates Windows shortcuts/registry entries
+    to point at the installed location.
+    """
+    src = (Path(source_dir) if source_dir is not None else get_project_root()).resolve()
+    dst = (Path(install_dir) if install_dir is not None else get_local_install_dir()).resolve()
+
+    same_dir = (str(src).lower() == str(dst).lower()) if sys.platform == "win32" else (src == dst)
+    if same_dir:
+        return {
+            "success": True,
+            "already_installed": True,
+            "install_dir": str(dst),
+            "main_py": str(get_main_py_path(app_root=dst)),
+            "executable": str(get_target_silent_executable(app_root=dst)),
+            "has_runtime": (dst / "runtime" / "pythonw.exe").is_file(),
+            "message": "Программа уже запущена из LocalAppData",
+        }
+
+    if not (src / "main.py").is_file():
+        raise RuntimeError(f"В исходной папке не найден main.py: {src}")
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    run_id = uuid.uuid4().hex[:8]
+    stage = dst.parent / f"_install_stage_{run_id}"
+    old_backup = dst.parent / f"_install_old_{run_id}"
+
+    try:
+        stage.mkdir(parents=True, exist_ok=True)
+        for item in src.iterdir():
+            if item.name in _INSTALL_EXCLUDE_TOP:
+                continue
+            target_item = stage / item.name
+            if item.is_dir():
+                shutil.copytree(item, target_item, ignore=_install_ignore_copy)
+            elif item.is_file():
+                shutil.copy2(item, target_item)
+
+        has_runtime = (stage / "runtime" / "pythonw.exe").is_file()
+        if has_runtime:
+            vbs = (
+                'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+                'Set sh = CreateObject("WScript.Shell")\r\n'
+                'dir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n'
+                'sh.CurrentDirectory = dir\r\n'
+                'sh.Run """" & dir & "\\runtime\\pythonw.exe"" """ & dir & "\\main.py""", 0, False\r\n'
+            )
+            (stage / "yt-dlp-wrapper.vbs").write_text(vbs, encoding="utf-8")
+
+        if dst.exists():
+            try:
+                dst.rename(old_backup)
+                stage.rename(dst)
+                shutil.rmtree(old_backup, onexc=_handle_rm_readonly)
+            except Exception as swap_err:
+                if old_backup.exists() and not dst.exists():
+                    try:
+                        old_backup.rename(dst)
+                    except Exception:
+                        pass
+                raise RuntimeError(
+                    f"Не удалось заменить существующую установку в {dst} (возможно, запущена старая копия): {swap_err}"
+                ) from swap_err
+        else:
+            stage.rename(dst)
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    integrations_updated: Dict[str, bool] = {}
+    if update_integrations and sys.platform == "win32":
+        integrations_updated["start_menu"] = set_start_menu_shortcut(True, app_root=dst)
+        auto_raw, _ = get_autostart_status()
+        if auto_raw:
+            integrations_updated["autostart"] = set_autostart(True, app_root=dst)
+        ctx_raw, _ = get_context_menu_status()
+        if ctx_raw:
+            integrations_updated["context_menu"] = set_context_menu(True, app_root=dst)
+        if has_desktop_shortcut():
+            integrations_updated["desktop_shortcut"] = create_desktop_shortcut(app_root=dst)
+
+    logger.info("Программа установлена в LocalAppData: %s", dst)
+    return {
+        "success": True,
+        "already_installed": False,
+        "install_dir": str(dst),
+        "main_py": str(get_main_py_path(app_root=dst)),
+        "executable": str(get_target_silent_executable(app_root=dst)),
+        "has_runtime": (dst / "runtime" / "pythonw.exe").is_file(),
+        "integrations_updated": integrations_updated,
+        "message": f"Установлено в {dst}",
+    }
+
+
+def spawn_launch_installed_app(
+    install_dir: Path,
+    wait_pid: Optional[int] = None,
+    open_settings: bool = True,
+) -> Path:
+    """
+    Launches a tiny detached PowerShell handoff script that waits for the current process
+    to exit, then starts the installed copy in %LOCALAPPDATA%\\yt-dlp-wrapper\\app.
+    """
+    dst = Path(install_dir).resolve()
+    pyw = get_target_silent_executable(app_root=dst)
+    main_py = get_main_py_path(app_root=dst)
+    tmp_dir = get_app_tmp_dir()
+    script_path = tmp_dir / f"launch_installed_{uuid.uuid4().hex[:8]}.ps1"
+
+    def _psq(s: str) -> str:
+        return "'" + str(s).replace("'", "''") + "'"
+
+    ui_args = f'@("`"{main_py}`"", "--settings")' if open_settings else f'@("`"{main_py}`"")'
+    lines = [
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        f"$WaitPid = {int(wait_pid if wait_pid is not None else os.getpid())}",
+        f"$PyExe   = {_psq(str(pyw))}",
+        f"$MainPy  = {_psq(str(main_py))}",
+        f"$WorkDir = {_psq(str(dst))}",
+        "$deadline = (Get-Date).AddSeconds(10)",
+        "while ((Get-Date) -lt $deadline) {",
+        "    if (-not (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)) { break }",
+        "    Start-Sleep -Milliseconds 200",
+        "}",
+        "Start-Sleep -Milliseconds 350",
+        'Start-Process -FilePath $PyExe -ArgumentList @("`"$MainPy`"", "--daemon") -WorkingDirectory $WorkDir -WindowStyle Hidden',
+        "Start-Sleep -Milliseconds 700",
+        f"Start-Process -FilePath $PyExe -ArgumentList {ui_args} -WorkingDirectory $WorkDir -WindowStyle Hidden",
+        "Start-Sleep -Seconds 1",
+        "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
+        "",
+    ]
+    script_path.write_text("\r\n".join(lines), encoding="utf-8-sig")
+
+    if sys.platform == "win32":
+        creationflags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+        subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script_path),
+            ],
+            cwd=str(tmp_dir),
+            creationflags=creationflags,
+            close_fds=True,
+        )
+    return script_path
+
+
+def cleanup_local_appdata(
+    appdata_dir: Optional[Path] = None,
+    preserve_installed_app: bool = True,
+) -> Dict[str, int]:
     """Removes ephemeral files & folders inside %LOCALAPPDATA%\\yt-dlp-wrapper (ignores locked files)."""
-    import shutil
     from core.paths import get_local_appdata_dir
 
     target = Path(appdata_dir) if appdata_dir is not None else get_local_appdata_dir()
@@ -329,6 +570,9 @@ def cleanup_local_appdata(appdata_dir: Optional[Path] = None) -> Dict[str, int]:
         return {"removed": 0, "skipped": 0}
 
     for child in list(target.iterdir()):
+        if preserve_installed_app and child.is_dir() and child.name.lower() == "app" and (child / "main.py").is_file():
+            skipped_items += 1
+            continue
         try:
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child, ignore_errors=False)
@@ -416,6 +660,7 @@ def full_reset_and_cleanup(
 def get_integration_info() -> Dict[str, Any]:
     auto_raw, auto_cmd = get_autostart_status()
     ctx_raw, ctx_cmd = get_context_menu_status()
+    install_dir = get_local_install_dir()
     return {
         "mode_label": f"Python {sys.version_info.major}.{sys.version_info.minor} (pythonw.exe)",
         "main_py": str(get_main_py_path()),
@@ -428,4 +673,7 @@ def get_integration_info() -> Dict[str, Any]:
         "context_menu_command": ctx_cmd,
         "start_menu_enabled": is_start_menu_shortcut_enabled(),
         "start_menu_path": str(get_start_menu_shortcut_path()),
+        "local_install_dir": str(install_dir),
+        "installed_in_local_appdata": is_installed_in_local_appdata(install_dir),
+        "running_from_local_appdata": is_running_from_local_appdata(install_dir),
     }

@@ -715,6 +715,14 @@ class AppDaemon:
         if cmd == "APP_UPDATE_STATUS":
             return {"status": "ok", "data": self.app_update_supervisor.get_job_status()}
 
+        if cmd == "APP_SHUTDOWN_FOR_HANDOFF":
+            def _delayed_handoff_stop() -> None:
+                time.sleep(0.2)
+                self.stop()
+
+            threading.Thread(target=_delayed_handoff_stop, name="DaemonHandoffStop", daemon=True).start()
+            return {"status": "ok", "ok": True}
+
         if cmd == "RESET_STATE":
             try:
                 if self.proxy_manager.is_running:

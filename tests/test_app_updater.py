@@ -238,5 +238,48 @@ class TestAppUpdater:
             assert st["auto_update"] is False
             assert sup.can_auto_update() is False
             assert st["current_version"] == APP_VERSION
+            assert APP_CHECK_INTERVAL == 3600
         finally:
             store.delete_root_tree(force=True)
+
+    def test_install_to_local_appdata_isolated(self, tmp_path):
+        from system import windows_integration as wi
+
+        src = tmp_path / "portable_src"
+        (src / "core").mkdir(parents=True)
+        (src / "runtime").mkdir(parents=True)
+        (src / ".git").mkdir(parents=True)
+        (src / "tests").mkdir(parents=True)
+        (src / "dist").mkdir(parents=True)
+        (src / "main.py").write_text("print('hi')\n", encoding="utf-8")
+        (src / "core" / "version.py").write_text('APP_VERSION = "2.0.0"\n', encoding="utf-8")
+        (src / "runtime" / "pythonw.exe").write_bytes(b"MZ-fake")
+        (src / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (src / "tests" / "dummy.py").write_text("", encoding="utf-8")
+
+        appdata = tmp_path / "localappdata"
+        dst = appdata / "app"
+
+        res = wi.install_to_local_appdata(source_dir=src, install_dir=dst, update_integrations=False)
+        assert res["success"] is True
+        assert res["already_installed"] is False
+        assert res["has_runtime"] is True
+        assert (dst / "main.py").is_file()
+        assert (dst / "runtime" / "pythonw.exe").is_file()
+        assert (dst / "yt-dlp-wrapper.vbs").is_file()
+        assert not (dst / ".git").exists()
+        assert not (dst / "tests").exists()
+        assert not (dst / "dist").exists()
+
+        # Same-dir guard
+        res_same = wi.install_to_local_appdata(source_dir=dst, install_dir=dst, update_integrations=False)
+        assert res_same["already_installed"] is True
+
+        # cleanup_local_appdata preserves installed app/ by default while cleaning tmp/
+        (appdata / "tmp").mkdir(parents=True, exist_ok=True)
+        (appdata / "tmp" / "old.log").write_text("log", encoding="utf-8")
+        stats = wi.cleanup_local_appdata(appdata_dir=appdata, preserve_installed_app=True)
+        assert (dst / "main.py").is_file()
+        assert not (appdata / "tmp").exists()
+        assert stats["removed"] >= 1
+

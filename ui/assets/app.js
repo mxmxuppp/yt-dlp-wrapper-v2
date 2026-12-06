@@ -68,8 +68,7 @@
     screenSettingsShortcuts: document.getElementById('screen-settings-shortcuts'),
     screenSettingsBrowsers: document.getElementById('screen-settings-browsers'),
     screenSettingsWinint: document.getElementById('screen-settings-winint'),
-    screenSettingsYtdlp: document.getElementById('screen-settings-ytdlp'),
-    screenSettingsAppUpdate: document.getElementById('screen-settings-appupdate'),
+    screenSettingsUpdates: document.getElementById('screen-settings-updates'),
 
     urlInput: document.getElementById('url-input'),
     btnPaste: document.getElementById('btn-paste'),
@@ -128,8 +127,7 @@
     hubDescProxy: document.getElementById('hub-desc-proxy'),
     hubDescCookhook: document.getElementById('hub-desc-cookhook'),
     hubDescWinint: document.getElementById('hub-desc-winint'),
-    hubDescYtdlp: document.getElementById('hub-desc-ytdlp'),
-    hubDescAppUpdate: document.getElementById('hub-desc-appupdate'),
+    hubDescUpdates: document.getElementById('hub-desc-updates'),
 
     btnPpEmbedThumb: document.getElementById('btn-pp-embed-thumb'),
     btnPpCropCover: document.getElementById('btn-pp-crop-cover'),
@@ -212,9 +210,12 @@
 
     winintModeLabel: document.getElementById('winint-mode-label'),
     winintTargetFile: document.getElementById('winint-target-file'),
+    winintInstallStatus: document.getElementById('winint-install-status'),
     btnWinAutostart: document.getElementById('btn-win-autostart'),
     btnWinCtx: document.getElementById('btn-win-ctx'),
     btnWinStartMenu: document.getElementById('btn-win-startmenu'),
+    rowWinInstallLocal: document.getElementById('row-win-install-local'),
+    valWinInstallLocal: document.getElementById('val-win-install-local'),
 
     ytdlpStatusActive: document.getElementById('ytdlp-status-active'),
     ytdlpStatusEjs: document.getElementById('ytdlp-status-ejs'),
@@ -230,7 +231,6 @@
     appupdStatusCurrent: document.getElementById('appupd-status-current'),
     appupdStatusLatest: document.getElementById('appupd-status-latest'),
     appupdStatusChecked: document.getElementById('appupd-status-checked'),
-    appupdStatusRepo: document.getElementById('appupd-status-repo'),
     appupdDevNote: document.getElementById('appupd-dev-note'),
     appupdIndicator: document.getElementById('appupd-indicator'),
     btnAppupdAuto: document.getElementById('btn-appupd-auto'),
@@ -270,8 +270,7 @@
     'screen-settings-browsers': 'screen-settings-cookhook',
     'screen-settings-shortcuts': 'screen-settings-cookhook',
     'screen-settings-winint': 'screen-settings-hub',
-    'screen-settings-ytdlp': 'screen-settings-hub',
-    'screen-settings-appupdate': 'screen-settings-hub',
+    'screen-settings-updates': 'screen-settings-hub',
   };
 
   function showToast(msg, kind = 'info', durationMs = 3200) {
@@ -422,10 +421,9 @@
       loadBrowsersList();
     } else if (screenEl === el.screenSettingsWinint) {
       loadWindowsIntegrationState();
-    } else if (screenEl === el.screenSettingsYtdlp) {
-      loadYtdlpState();
-    } else if (screenEl === el.screenSettingsAppUpdate) {
+    } else if (screenEl === el.screenSettingsUpdates) {
       loadAppUpdateState();
+      loadYtdlpState();
     }
 
     // Trigger immediate height measurement on the exact transition frame
@@ -1321,8 +1319,7 @@
       el.hubDescProxy.textContent = s.proxy || '';
       el.hubDescCookhook.textContent = s.cookhook || '';
       el.hubDescWinint.textContent = s.windows || '';
-      if (el.hubDescYtdlp) el.hubDescYtdlp.textContent = s.ytdlp || '';
-      if (el.hubDescAppUpdate) el.hubDescAppUpdate.textContent = s.appupdate || '';
+      if (el.hubDescUpdates) el.hubDescUpdates.textContent = s.updates || '';
     } catch (e) { /* ignore */ }
   }
 
@@ -1331,10 +1328,8 @@
   document.getElementById('menu-hub-proxy').addEventListener('click', () => showScreen(el.screenSettingsProxy));
   document.getElementById('menu-hub-cookhook').addEventListener('click', () => showScreen(el.screenSettingsCookhook));
   document.getElementById('menu-hub-winint').addEventListener('click', () => showScreen(el.screenSettingsWinint));
-  const menuHubYtdlp = document.getElementById('menu-hub-ytdlp');
-  if (menuHubYtdlp) menuHubYtdlp.addEventListener('click', () => showScreen(el.screenSettingsYtdlp));
-  const menuHubAppUpdate = document.getElementById('menu-hub-appupdate');
-  if (menuHubAppUpdate) menuHubAppUpdate.addEventListener('click', () => showScreen(el.screenSettingsAppUpdate));
+  const menuHubUpdates = document.getElementById('menu-hub-updates');
+  if (menuHubUpdates) menuHubUpdates.addEventListener('click', () => showScreen(el.screenSettingsUpdates));
 
   // Postprocess
   async function loadPostprocessState() {
@@ -2235,12 +2230,38 @@
   });
 
   // Windows Integration
+  let winintLastState = null;
   async function loadWindowsIntegrationState() {
     renderWinintUI(await window.pywebview.api.get_windows_integration_state());
   }
   function renderWinintUI(s) {
+    winintLastState = s || null;
     el.winintModeLabel.textContent = s.mode_label || 'Python';
     el.winintTargetFile.textContent = s.target_file || '';
+    if (el.winintInstallStatus) {
+      if (s.running_from_local_appdata) {
+        el.winintInstallStatus.textContent = `Установлена (${s.local_install_dir || 'LocalAppData'})`;
+        el.winintInstallStatus.className = 'green-text';
+      } else if (s.installed_in_local_appdata) {
+        el.winintInstallStatus.textContent = `Portable (есть копия в LocalAppData)`;
+        el.winintInstallStatus.className = 'yellow-text';
+      } else {
+        el.winintInstallStatus.textContent = 'Portable (не установлена в LocalAppData)';
+        el.winintInstallStatus.className = 'dim-text';
+      }
+    }
+    if (el.valWinInstallLocal) {
+      if (s.running_from_local_appdata) {
+        el.valWinInstallLocal.textContent = '[ Установлена ]';
+        el.valWinInstallLocal.className = 'dim-text';
+      } else if (s.installed_in_local_appdata) {
+        el.valWinInstallLocal.textContent = '[ Переустановить ]';
+        el.valWinInstallLocal.className = 'yellow-text';
+      } else {
+        el.valWinInstallLocal.textContent = '[ Установить ]';
+        el.valWinInstallLocal.className = 'green-text';
+      }
+    }
     updateToggleBtn(el.btnWinAutostart, s.autostart_enabled);
     updateToggleBtn(el.btnWinCtx, s.context_menu_enabled);
     updateToggleBtn(el.btnWinStartMenu, s.start_menu_enabled);
@@ -2269,6 +2290,33 @@
     const r = await window.pywebview.api.create_desktop_shortcut();
     showToast(r.success ? 'Ярлык создан на Рабочем столе' : 'Не удалось создать ярлык', r.success ? 'ok' : 'err');
   });
+  if (el.rowWinInstallLocal) {
+    el.rowWinInstallLocal.addEventListener('click', () => {
+      if (winintLastState && winintLastState.running_from_local_appdata) {
+        showToast('Программа уже установлена и запущена из LocalAppData', 'info');
+        return;
+      }
+      showConfirmModal(
+        'Программа будет скопирована в %LOCALAPPDATA%\\yt-dlp-wrapper\\app, ярлыки и активные интеграции Windows обновятся на новый путь, после чего приложение перезапустится оттуда (исходную portable-папку можно будет удалить). Продолжить?',
+        async () => {
+          showToast('Установка в LocalAppData...', 'info', 4000);
+          const r = await window.pywebview.api.install_to_local_appdata();
+          if (r && r.state) renderWinintUI(r.state);
+          if (r && r.success) {
+            showToast(r.message || 'Программа установлена в LocalAppData', 'ok', 4500);
+          } else {
+            showToast((r && r.error) || 'Ошибка установки в LocalAppData', 'err', 5000);
+          }
+        },
+        null,
+        {
+          title: 'УСТАНОВКА ПРОГРАММЫ В LOCALAPPDATA',
+          yesLabel: '[ Установить ]',
+          noLabel: '[ Отмена (Esc) ]',
+        }
+      );
+    });
+  }
   document.getElementById('row-win-full-reset').addEventListener('click', () => {
     showConfirmModal(
       'Будут удалены все настройки, прокси, куки и история из реестра, отключены автозагрузка, контекстное меню и ярлыки, восстановлены ярлыки браузеров и очищены временные файлы (%LOCALAPPDATA%\\yt-dlp-wrapper). Продолжить?',
@@ -2435,9 +2483,6 @@
       el.appupdStatusLatest.className = 'dim-text';
     }
     el.appupdStatusChecked.textContent = s.last_checked_at || 'Не проверялась';
-    if (el.appupdStatusRepo && s.repo) {
-      el.appupdStatusRepo.textContent = s.repo;
-    }
     updateToggleBtn(el.btnAppupdAuto, s.auto_update !== false);
 
     if (el.appupdDevNote) {
@@ -2847,8 +2892,7 @@
       else if (k === '3') showScreen(el.screenSettingsProxy);
       else if (k === '4') showScreen(el.screenSettingsCookhook);
       else if (k === '5') showScreen(el.screenSettingsWinint);
-      else if (k === '6') showScreen(el.screenSettingsYtdlp);
-      else if (k === '7') showScreen(el.screenSettingsAppUpdate);
+      else if (k === '6') showScreen(el.screenSettingsUpdates);
     } else if (active === el.screenSettingsPostprocess) {
       if (k === '1') togglePp('embed_thumbnail');
       else if (k === '2') togglePp('crop_music_cover');
@@ -2901,18 +2945,18 @@
       else if (k === '2') document.getElementById('row-win-ctx').click();
       else if (k === '3') document.getElementById('row-win-startmenu').click();
       else if (k === '4') document.getElementById('row-win-shortcut').click();
-      else if (k === '5') document.getElementById('row-win-full-reset').click();
-    } else if (active === el.screenSettingsYtdlp) {
-      if (k === '1') document.getElementById('row-ytdlp-auto').click();
-      else if (k === '2') document.getElementById('row-ytdlp-check').click();
-      else if (k === '3') document.getElementById('row-ytdlp-update').click();
-      else if (k === '4' && el.rowYtdlpRollback && !el.rowYtdlpRollback.classList.contains('hidden')) {
-        el.rowYtdlpRollback.click();
-      }
-    } else if (active === el.screenSettingsAppUpdate) {
+      else if (k === '5') document.getElementById('row-win-install-local').click();
+      else if (k === '6') document.getElementById('row-win-full-reset').click();
+    } else if (active === el.screenSettingsUpdates) {
       if (k === '1') document.getElementById('row-appupd-auto').click();
       else if (k === '2') document.getElementById('row-appupd-check').click();
       else if (k === '3') document.getElementById('row-appupd-update').click();
+      else if (k === '4') document.getElementById('row-ytdlp-auto').click();
+      else if (k === '5') document.getElementById('row-ytdlp-check').click();
+      else if (k === '6') document.getElementById('row-ytdlp-update').click();
+      else if (k === '7' && el.rowYtdlpRollback && !el.rowYtdlpRollback.classList.contains('hidden')) {
+        el.rowYtdlpRollback.click();
+      }
     }
   });
 })();

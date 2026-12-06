@@ -395,24 +395,24 @@ class WebBridge:
         auto_lbl = "ВКЛ" if w_info["autostart_enabled"] else "ВЫКЛ"
         ctx_lbl = "ВКЛ" if w_info["context_menu_enabled"] else "ВЫКЛ"
         sm_lbl = "ВКЛ" if w_info.get("start_menu_enabled") else "ВЫКЛ"
-        win_summary = f"Автозапуск: {auto_lbl} │ Контекстное меню: {ctx_lbl} │ Поиск/Пуск: {sm_lbl}"
-
-        yt_st_data = self.get_ytdlp_state()
-        yt_ver = yt_st_data.get("active_version") or "?"
-        yt_ejs = yt_st_data.get("ejs_version") or "?"
-        yt_auto = "ВКЛ" if yt_st_data.get("auto_update", True) else "ВЫКЛ"
-        if yt_st_data.get("update_available") and yt_st_data.get("latest_version"):
-            ytdlp_summary = f"Версия: {yt_ver} → {yt_st_data['latest_version']} доступно │ Авто: {yt_auto}"
-        else:
-            ytdlp_summary = f"Версия: {yt_ver} (EJS {yt_ejs}) │ Автообновление: {yt_auto}"
+        loc_lbl = "LocalAppData" if w_info.get("running_from_local_appdata") else "Portable"
+        win_summary = f"{loc_lbl} │ Автозапуск: {auto_lbl} │ Меню: {ctx_lbl} │ Пуск: {sm_lbl}"
 
         app_st_data = self.get_app_update_state()
         app_ver = app_st_data.get("current_version") or "?"
-        app_auto = "ВКЛ" if app_st_data.get("auto_update", True) else "ВЫКЛ"
         if app_st_data.get("update_available") and app_st_data.get("latest_version"):
-            app_summary = f"v{app_ver} → v{app_st_data['latest_version']} доступно │ Авто: {app_auto}"
+            app_part = f"v{app_ver} → v{app_st_data['latest_version']}!"
         else:
-            app_summary = f"Версия: v{app_ver} │ Автообновление: {app_auto}"
+            app_part = f"v{app_ver}"
+
+        yt_st_data = self.get_ytdlp_state()
+        yt_ver = yt_st_data.get("active_version") or "?"
+        if yt_st_data.get("update_available") and yt_st_data.get("latest_version"):
+            yt_part = f"{yt_ver} → {yt_st_data['latest_version']}!"
+        else:
+            yt_part = yt_ver
+
+        updates_summary = f"Программа: {app_part} │ yt-dlp: {yt_part}"
 
         return {
             "postprocess": pp_summary,
@@ -420,8 +420,7 @@ class WebBridge:
             "proxy": px_summary,
             "cookhook": ck_summary,
             "windows": win_summary,
-            "ytdlp": ytdlp_summary,
-            "appupdate": app_summary,
+            "updates": updates_summary,
         }
 
     # --- 1. Post-processing ---
@@ -838,6 +837,9 @@ class WebBridge:
             "context_menu_enabled": bool(info["context_menu_enabled"]),
             "start_menu_enabled": bool(info.get("start_menu_enabled", False)),
             "start_menu_path": info.get("start_menu_path", ""),
+            "local_install_dir": info.get("local_install_dir", ""),
+            "installed_in_local_appdata": bool(info.get("installed_in_local_appdata", False)),
+            "running_from_local_appdata": bool(info.get("running_from_local_appdata", False)),
         }
 
     def toggle_autostart(self) -> Dict[str, Any]:
@@ -864,6 +866,50 @@ class WebBridge:
     def create_desktop_shortcut(self) -> Dict[str, Any]:
         ok = win_int.create_desktop_shortcut()
         return {"success": ok}
+
+    def install_to_local_appdata(self) -> Dict[str, Any]:
+        if self.is_download_active():
+            return {
+                "success": False,
+                "error": "Дождитесь завершения активной загрузки перед установкой",
+                "state": self.get_windows_integration_state(),
+            }
+        try:
+            res = win_int.install_to_local_appdata(update_integrations=True)
+        except Exception as e:
+            return {
+                "success": False,
+                "error": str(e),
+                "state": self.get_windows_integration_state(),
+            }
+
+        if res.get("already_installed"):
+            return {
+                "success": True,
+                "already_installed": True,
+                "restarting": False,
+                "install_dir": res.get("install_dir", ""),
+                "message": res.get("message", "Программа уже запущена из LocalAppData"),
+                "state": self.get_windows_integration_state(),
+            }
+
+        install_dir = Path(res["install_dir"])
+        win_int.spawn_launch_installed_app(install_dir, wait_pid=os.getpid(), open_settings=True)
+        self._daemon_client.call("APP_SHUTDOWN_FOR_HANDOFF", timeout_ms=1500)
+
+        def _exit_after_reply() -> None:
+            time.sleep(0.4)
+            self.force_quit()
+
+        threading.Thread(target=_exit_after_reply, name="UIInstallHandoffExit", daemon=True).start()
+        return {
+            "success": True,
+            "already_installed": False,
+            "restarting": True,
+            "install_dir": str(install_dir),
+            "message": f"Установлено в {install_dir} — перезапуск...",
+            "state": self.get_windows_integration_state(),
+        }
 
     def full_reset_program(self) -> Dict[str, Any]:
         """Full reset of all settings, registry keys, Windows integrations, and AppData tails."""

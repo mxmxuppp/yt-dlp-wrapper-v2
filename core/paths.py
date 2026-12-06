@@ -120,6 +120,11 @@ def get_app_update_dir() -> Path:
     return d
 
 
+def get_local_install_dir() -> Path:
+    """Returns %LOCALAPPDATA%\\yt-dlp-wrapper\\app where the program installs itself (does not create it)."""
+    return get_local_appdata_dir() / "app"
+
+
 def init_secure_temp_env() -> None:
     """Redirects TEMP/TMP and tempfile.tempdir to %LOCALAPPDATA%\\yt-dlp-wrapper\\tmp."""
     app_tmp = str(get_app_tmp_dir().resolve())
