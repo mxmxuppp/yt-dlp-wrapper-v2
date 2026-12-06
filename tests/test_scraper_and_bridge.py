@@ -190,6 +190,51 @@ class TestScraperPipeline:
         assert res["summary"]["title"] == "Live 2K"
         assert any(o["height"] == 1440 for o in res["summary"]["video_options"])
 
+    def test_direct_allowed_does_not_race_proxy_before_direct_fails(self, monkeypatch):
+        from scraper.models import StreamFormat
+
+        class FakeProxyManager:
+            def __init__(self):
+                self.http_proxy_url = "http://127.0.0.1:12211"
+                self.current_country = "NL"
+                self.current_node_tag = "node-nl-1"
+
+            def is_direct_allowed(self, svc):
+                return True
+
+            def ensure_running(self):
+                return True
+
+            def rotate_safe_region(self):
+                return "NL"
+
+        seen_proxies: list = []
+
+        def fake_scrape(url, session=None, proxy_url=None, timeout=6.0, client_profile=None):
+            seen_proxies.append(proxy_url)
+            return MediaMetadata(
+                id="dir12345678",
+                title="Direct Video",
+                formats=[
+                    StreamFormat(format_id="308", url="https://ex/308", height=1440, has_video=True, has_audio=False),
+                    StreamFormat(format_id="251", url="https://ex/251", has_video=False, has_audio=True),
+                ],
+            )
+
+        pm = FakeProxyManager()
+        pipe = ScraperPipeline(proxy_manager=pm, cache=MetadataCache())
+        monkeypatch.setattr(pipe.youtube_scraper, "scrape", fake_scrape)
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("skip")))
+
+        try:
+            res = pipe.scrape("https://www.youtube.com/watch?v=dir12345678", use_cache=False)
+        finally:
+            pipe.close()
+
+        assert res.success is True
+        assert res.used_proxy is False
+        assert seen_proxies and all(p is None for p in seen_proxies)
+
 
 class TestWebBridgeAndWindowArgs:
     def test_parse_ui_args(self):

@@ -155,9 +155,11 @@ class ScraperPipeline:
         try:
             profiles = ("VISIONOS", "WEB_REMIX") if is_music else ("VISIONOS", "WEB")
             if direct_allowed:
+                # When direct is allowed, try direct first so a proxy response never hijacks
+                # direct downloads; Safe-Hop proxy rescue below still triggers if direct fails.
                 for prof in profiles:
                     futures[self._executor.submit(self.youtube_scraper.scrape, url, None, None, 4.5, prof)] = f"innertube:direct_{prof.lower()}"
-            if proxy_url:
+            elif proxy_url:
                 for prof in profiles:
                     futures[self._executor.submit(self.youtube_scraper.scrape, url, None, proxy_url, 4.8, prof)] = f"innertube:proxy_{prof.lower()}"
             if allow_ytdlp:

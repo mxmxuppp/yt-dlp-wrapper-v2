@@ -391,3 +391,96 @@ class TestProgress8020AndUIFormats:
         assert ogg["chapter002name"] == ["Main Theme"]
         assert ogg["chapter003"] == ["00:02:00.000"]
         assert ogg["chapter003name"] == ["Outro"]
+
+    def test_fast_ram_audio_pipeline_uses_chunked_range_headers(self, tmp_path, monkeypatch):
+        import requests
+        import downloader.audio_pipeline as ap
+        from downloader.ffmpeg_worker import run_ffmpeg_isolated
+
+        assert ap._parse_content_range_total("bytes 0-1048575/3433755") == 3433755
+        assert ap._parse_content_range_total("bytes 0-10/*") is None
+        assert ap._parse_content_range_total(None) is None
+
+        try:
+            # Build a valid small WebM/Opus payload
+            wav = tmp_path / "src.wav"
+            with wave.open(str(wav), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(48000)
+                wf.writeframes(_make_stereo_pcm(1.0, (440.0, 880.0)))
+            webm = tmp_path / "src.webm"
+            rc, _, err = run_ffmpeg_isolated(["-y", "-i", str(wav), "-c:a", "libopus", "-b:a", "128k", str(webm)])
+            assert rc == 0, err
+            payload = webm.read_bytes()
+            total = len(payload)
+            assert total > 4000
+
+            seen_ranges: list[str] = []
+
+            class _FakeResp:
+                def __init__(self, start: int, end: int):
+                    actual_end = min(end, total - 1)
+                    self._slice = payload[start : actual_end + 1]
+                    self.status_code = 206
+                    self.headers = {
+                        "Content-Range": f"bytes {start}-{actual_end}/{total}",
+                        "Content-Length": str(len(self._slice)),
+                    }
+                    self.closed = False
+
+                def iter_content(self, chunk_size: int = 65536):
+                    # Serve in two pieces to also test streaming loop
+                    mid = max(1, len(self._slice) // 2)
+                    yield self._slice[:mid]
+                    if mid < len(self._slice):
+                        yield self._slice[mid:]
+
+                def close(self):
+                    self.closed = True
+
+            def _fake_get(self_sess, url, headers=None, **kwargs):
+                rng = (headers or {}).get("Range", "")
+                seen_ranges.append(rng)
+                assert rng.startswith("bytes="), f"Expected Range header, got {rng!r}"
+                s_str, e_str = rng[6:].split("-", 1)
+                start = int(s_str)
+                # Deliberately cap each server 206 response to 4096 bytes to force multi-range iteration
+                end = min(int(e_str), start + 4095)
+                return _FakeResp(start, end)
+
+            monkeypatch.setattr(requests.Session, "get", _fake_get)
+
+            pre_info = {
+                "id": "rngtest1234",
+                "title": "Range Song",
+                "artist": "Tester",
+                "duration": 1.0,
+                "formats": [{
+                    "format_id": "251",
+                    "url": "https://rr1---sn.googlevideo.com/videoplayback?itag=251",
+                    "protocol": "https",
+                    "acodec": "opus",
+                    "vcodec": "none",
+                    "abr": 128,
+                    "filesize": total,
+                }],
+            }
+            res = ap.try_fast_ram_audio_pipeline(
+                pre_extracted_info=pre_info,
+                format_id="251",
+                target_format="opus",
+                mp3_quality="best",
+                output_dir=tmp_path,
+                filename_template="%(artist)s - %(title)s.%(ext)s",
+                embed_metadata=True,
+                embed_thumbnail=False,
+            )
+            assert res is not None
+            out_path, out_sz, _ = res
+            assert out_path.is_file() and out_sz > 1000
+            assert len(seen_ranges) >= 2
+            assert seen_ranges[0].startswith("bytes=0-")
+            assert abs(OggOpus(str(out_path)).info.length - 1.0) < 0.15
+        finally:
+            shutdown_persistent_worker()

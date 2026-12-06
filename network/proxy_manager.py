@@ -46,6 +46,9 @@ from .subscription import fetch_subscription_text, parse_nodes_universal
 
 PROXY_SECTION = "Proxy"
 DEFAULT_SUB_URL = DEFAULT_SUBSCRIPTION_URL
+MAX_NODE_LATENCY_MS = 500
+HEALTH_EVICT_FAIL_STREAK = 2
+HEALTH_OFFLINE_STREAK = 5
 
 GOOGLE_SW_DATA_URLS = [
     "https://www.youtube.com/sw.js_data",
@@ -249,6 +252,9 @@ class ProxyManager:
         self.is_syncing: bool = False
         self._cancel_sync_event = threading.Event()
         self._sync_snapshot: Optional[Tuple[List[ProxyNode], Optional[str], Optional[str]]] = None
+        self._node_fail_streaks: Dict[str, int] = {}
+        self._consecutive_global_fails: int = 0
+        self._health_dirty: bool = False
 
         self.load()
 
@@ -324,13 +330,22 @@ class ProxyManager:
             else:
                 self.direct_services = {"youtube": False, "youtube_music": False}
 
+            self._node_fail_streaks.clear()
+            self._consecutive_global_fails = 0
+            self._health_dirty = False
+
             raw_nodes = self.store.get_compressed_json(PROXY_SECTION, "NodesCache", [])
             if isinstance(raw_nodes, list):
                 for item in raw_nodes:
                     if isinstance(item, dict):
                         node = ProxyNode.from_compact_dict(item)
-                        if node.server and node.server_port > 0 and not is_cloudflare_or_anycast(node):
-                            self.nodes.append(node)
+                        if not (node.server and node.server_port > 0 and not is_cloudflare_or_anycast(node)):
+                            continue
+                        if (node.latency_yt is not None and node.latency_yt > MAX_NODE_LATENCY_MS) or (
+                            node.latency_ytm is not None and node.latency_ytm > MAX_NODE_LATENCY_MS
+                        ):
+                            continue
+                        self.nodes.append(node)
 
             if self.nodes:
                 if not self.current_node_tag or not any(n.tag == self.current_node_tag for n in self.nodes):
@@ -399,7 +414,12 @@ class ProxyManager:
             pass
         return self._host_country
 
-    def _filter_working_locked(self, nodes: List[ProxyNode], strict: bool = True) -> List[ProxyNode]:
+    def _filter_working_locked(
+        self,
+        nodes: List[ProxyNode],
+        strict: bool = True,
+        max_latency_ms: Optional[int] = MAX_NODE_LATENCY_MS,
+    ) -> List[ProxyNode]:
         host_c = self._host_country
         out: List[ProxyNode] = []
         seen_endpoints: Set[str] = set()
@@ -416,6 +436,11 @@ class ProxyManager:
                 continue
             if strict and not {"youtube", "youtube_music"}.issubset(set(n.available_services)):
                 continue
+            if max_latency_ms is not None:
+                if n.latency_yt is not None and n.latency_yt > max_latency_ms:
+                    continue
+                if n.latency_ytm is not None and n.latency_ytm > max_latency_ms:
+                    continue
             ep = f"{n.type}:{n.server}:{n.server_port}:{n.username or ''}"
             if ep in seen_endpoints:
                 continue
@@ -677,7 +702,12 @@ class ProxyManager:
 
     # --- Pinging & Transactional Sync (keeps ONLY working nodes) ---
 
-    def ping_node_services(self, tag: str, timeout_ms: int = 2000) -> Dict[str, Optional[int]]:
+    def ping_node_services(
+        self,
+        tag: str,
+        timeout_ms: int = MAX_NODE_LATENCY_MS,
+        max_latency_ms: Optional[int] = None,
+    ) -> Dict[str, Optional[int]]:
         node = self.get_node(tag)
         if not node:
             return {"youtube": None, "youtube_music": None}
@@ -687,9 +717,12 @@ class ProxyManager:
             node.available_services = []
             return {"youtube": None, "youtube_music": None}
 
+        limit = timeout_ms if max_latency_ms is None else max_latency_ms
         delays = self.runner.clash_client.ping_services(node.tag, timeout_ms=timeout_ms)
-        node.latency_yt = delays.get("youtube")
-        node.latency_ytm = delays.get("youtube_music")
+        yt = delays.get("youtube")
+        ytm = delays.get("youtube_music")
+        node.latency_yt = yt if (yt is not None and 0 < yt <= limit) else None
+        node.latency_ytm = ytm if (ytm is not None and 0 < ytm <= limit) else None
         services = []
         if node.latency_yt is not None:
             services.append("youtube")
@@ -698,7 +731,144 @@ class ProxyManager:
         node.available_services = services
         node.is_alive = len(services) == 2
         node.is_active = node.is_alive
-        return delays
+        return {"youtube": node.latency_yt, "youtube_music": node.latency_ytm}
+
+    def get_node_tags_snapshot(self) -> List[str]:
+        with self._lock:
+            return [n.tag for n in self.nodes]
+
+    def probe_node_health(
+        self,
+        tag: str,
+        max_latency_ms: int = MAX_NODE_LATENCY_MS,
+    ) -> Dict[str, Any]:
+        """
+        Lightweight background health check for a single node via Clash API (no port changes, no restart).
+        - Updates live YT/YTM latencies on success and clears quarantine.
+        - On 1st failure: quarantines the node and immediately switches away if it is active.
+        - On 2nd consecutive failure: evicts dead/slow (> max_latency_ms) node from pool and persists.
+        - Protects the pool from being wiped during local network outages (HEALTH_OFFLINE_STREAK).
+        """
+        out: Dict[str, Any] = {
+            "tag": tag,
+            "checked": False,
+            "healthy": False,
+            "yt": None,
+            "ytm": None,
+            "evicted": False,
+            "switched_to": None,
+            "offline_suspected": False,
+        }
+        if not tag or not self.enabled or self.is_syncing or not self.is_running:
+            return out
+
+        with self._lock:
+            node = next((n for n in self.nodes if n.tag == tag), None)
+            if node is None:
+                return out
+
+        delays = self.runner.clash_client.ping_services(tag, timeout_ms=max_latency_ms)
+        yt = delays.get("youtube")
+        ytm = delays.get("youtube_music")
+        yt_ok = yt is not None and 0 < yt <= max_latency_ms
+        ytm_ok = ytm is not None and 0 < ytm <= max_latency_ms
+        healthy = yt_ok and ytm_ok
+
+        out["checked"] = True
+        out["healthy"] = healthy
+        out["yt"] = yt
+        out["ytm"] = ytm
+
+        need_switch = False
+        need_stop = False
+        evicted = False
+
+        with self._lock:
+            if self.is_syncing:
+                return out
+            node = next((n for n in self.nodes if n.tag == tag), None)
+            if node is None:
+                return out
+
+            if healthy:
+                self._consecutive_global_fails = 0
+                self._node_fail_streaks.pop(tag, None)
+                node.latency_yt = yt
+                node.latency_ytm = ytm
+                node.available_services = ["youtube", "youtube_music"]
+                node.is_alive = True
+                node.is_active = True
+                node.pool_status = "available"
+                self._health_dirty = True
+            else:
+                if yt is None and ytm is None:
+                    self._consecutive_global_fails += 1
+                else:
+                    # Node responded (just too slow), so local internet is up.
+                    self._consecutive_global_fails = 0
+
+                if self._consecutive_global_fails >= HEALTH_OFFLINE_STREAK:
+                    out["offline_suspected"] = True
+                    return out
+
+                streak = self._node_fail_streaks.get(tag, 0) + 1
+                self._node_fail_streaks[tag] = streak
+                node.latency_yt = yt
+                node.latency_ytm = ytm
+
+                other_healthy = [
+                    n for n in self.nodes
+                    if n.tag != tag and n.is_alive and n.is_active and n.pool_status != "quarantine"
+                ]
+
+                if streak < HEALTH_EVICT_FAIL_STREAK:
+                    if other_healthy:
+                        node.pool_status = "quarantine"
+                    if tag == self.current_node_tag and other_healthy:
+                        need_switch = True
+                else:
+                    can_evict = len(self.nodes) > 1 or self._consecutive_global_fails == 0
+                    if can_evict:
+                        node.is_alive = False
+                        node.is_active = False
+                        self.nodes = [n for n in self.nodes if n.tag != tag]
+                        self._node_fail_streaks.pop(tag, None)
+                        evicted = True
+                        self._health_dirty = True
+                        if tag == self.current_node_tag:
+                            if self.nodes:
+                                need_switch = True
+                            else:
+                                self.current_node_tag = None
+                                need_stop = True
+
+        if need_switch:
+            switched = self.auto_select_fastest("youtube")
+            if switched is None and self.nodes:
+                fallback_tag = self.nodes[0].tag
+                if self.switch_to_node(fallback_tag):
+                    switched = fallback_tag
+            out["switched_to"] = switched
+        elif need_stop:
+            self.stop()
+
+        if evicted:
+            out["evicted"] = True
+            self.flush_health_changes(force=True)
+
+        return out
+
+    def flush_health_changes(self, force: bool = False) -> bool:
+        """Re-sorts pool by fresh live latencies and persists to Registry if dirty."""
+        with self._lock:
+            if self.is_syncing:
+                return False
+            if not force and not self._health_dirty:
+                return False
+            self.nodes.sort(key=lambda n: (1 if n.pool_status == "quarantine" else 0, n.latency_ms or 99999))
+            self._save_locked()
+            self._health_dirty = False
+            return True
 
     def measure_current_pings(self) -> Dict[str, Optional[int]]:
         """Measures TCP latency to current node + Clash API pings for YT & YTM."""
@@ -764,7 +934,7 @@ class ProxyManager:
         source_type: Optional[str] = None,
         subscription_url: Optional[str] = None,
         custom_text: Optional[str] = None,
-        timeout_ms: int = 1400,
+        timeout_ms: int = MAX_NODE_LATENCY_MS,
         max_workers: int = 60,
         resolve_egress: bool = True,
         progress_callback: Optional[Callable[[int, int, int], None]] = None,
@@ -836,8 +1006,9 @@ class ProxyManager:
                         except Exception:
                             pass
 
-            # Keep ONLY nodes that passed both YT & YTM
-            candidates = self.get_working_nodes(strict=True)
+            # Keep ONLY nodes that passed both YT & YTM within timeout_ms
+            with self._lock:
+                candidates = self._filter_working_locked(self.nodes, strict=True, max_latency_ms=timeout_ms)
 
             # 3. Parallel Egress GeoIP check via isolated worker ports
             if resolve_egress and candidates:
@@ -897,12 +1068,15 @@ class ProxyManager:
 
             # 4. Final pruning: keep ONLY verified working nodes, sorted by latency
             with self._lock:
-                final_working = self._filter_working_locked(candidates, strict=True)
+                final_working = self._filter_working_locked(candidates, strict=True, max_latency_ms=timeout_ms)
                 final_working.sort(key=lambda n: n.latency_ms or 99999)
                 self.nodes = final_working
                 self.last_synced_at = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
                 self.current_node_tag = final_working[0].tag if final_working else None
                 self._sync_snapshot = None
+                self._node_fail_streaks.clear()
+                self._consecutive_global_fails = 0
+                self._health_dirty = False
                 self.is_syncing = False
                 compressed_bytes = self._save_locked()
 

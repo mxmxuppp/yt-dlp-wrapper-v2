@@ -452,3 +452,140 @@ class TestProxyManagerCompressionAndBehavior:
 
         monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _FakeOpener("aws_fallback"))
         assert check_outbound_country(proxy_url=None) == (None, "213.230.78.170")
+
+    def test_strict_latency_cap_filters_slow_nodes_on_ping_save_and_load(self, isolated_registry: RegistryStore, monkeypatch):
+        from network.proxy_manager import MAX_NODE_LATENCY_MS
+
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        fast = ProxyNode(
+            tag="NL-Fast",
+            type="vless",
+            server="185.20.10.1",
+            server_port=443,
+            country="NL",
+            actual_country="NL",
+            latency_yt=210,
+            latency_ytm=240,
+            available_services=["youtube", "youtube_music"],
+            is_alive=True,
+        )
+        slow = ProxyNode(
+            tag="JP-Slow",
+            type="shadowsocks",
+            server="8.216.9.151",
+            server_port=443,
+            country="JP",
+            actual_country="JP",
+            latency_yt=900,
+            latency_ytm=950,
+            available_services=["youtube", "youtube_music"],
+            is_alive=True,
+        )
+        pm.nodes = [fast, slow]
+
+        # ping_node_services strictly rejects delays > MAX_NODE_LATENCY_MS
+        monkeypatch.setattr(
+            pm.runner.clash_client,
+            "ping_services",
+            lambda tag, timeout_ms=MAX_NODE_LATENCY_MS: {"youtube": 220, "youtube_music": 230}
+            if tag == "NL-Fast"
+            else {"youtube": MAX_NODE_LATENCY_MS + 120, "youtube_music": 250},
+        )
+        pm.ping_node_services("NL-Fast")
+        pm.ping_node_services("JP-Slow")
+        assert fast.is_alive is True
+        assert slow.is_alive is False
+
+        # Even if a legacy >MAX_NODE_LATENCY_MS entry exists in Registry, load() drops it
+        isolated_registry.set_compressed_json(
+            "Proxy",
+            "NodesCache",
+            [
+                {"t": "NL-Fast", "y": "vless", "s": "185.20.10.1", "p": 443, "c": "NL", "ly": 210, "lm": 240},
+                {"t": "JP-Slow", "y": "shadowsocks", "s": "8.216.9.151", "p": 443, "c": "JP", "ly": 910, "lm": 950},
+            ],
+        )
+        pm_reloaded = ProxyManager(store=isolated_registry, auto_start=False)
+        assert [n.tag for n in pm_reloaded.nodes] == ["NL-Fast"]
+
+    def test_background_health_probe_switches_evicts_and_protects_offline(self, isolated_registry: RegistryStore, monkeypatch):
+        from network.proxy_manager import MAX_NODE_LATENCY_MS, HEALTH_OFFLINE_STREAK
+        from daemon.proxy_supervisor import ProxySupervisor
+
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        n1 = ProxyNode(
+            tag="CH-Degraded", type="shadowsocks", server="208.69.78.1", server_port=443,
+            country="CH", actual_country="CH", latency_yt=260, latency_ytm=270,
+            available_services=["youtube", "youtube_music"], is_alive=True,
+        )
+        n2 = ProxyNode(
+            tag="NL-Good", type="vless", server="109.201.152.181", server_port=443,
+            country="NL", actual_country="NL", latency_yt=200, latency_ytm=220,
+            available_services=["youtube", "youtube_music"], is_alive=True,
+        )
+        n3 = ProxyNode(
+            tag="DE-Good", type="vless", server="152.53.182.222", server_port=8443,
+            country="DE", actual_country="DE", latency_yt=230, latency_ytm=240,
+            available_services=["youtube", "youtube_music"], is_alive=True,
+        )
+        pm.nodes = [n1, n2, n3]
+        pm.current_node_tag = "CH-Degraded"
+        pm.save()
+
+        # Mock sing-box running + Clash API selector/pings without spawning real _libbox
+        monkeypatch.setattr(type(pm.runner), "is_running", property(lambda self: True))
+        monkeypatch.setattr(pm.runner.clash_client, "select_proxy", lambda tag, selector="GLOBAL": True)
+
+        ping_map = {
+            "CH-Degraded": {"youtube": 950, "youtube_music": 960},
+            "NL-Good": {"youtube": 195, "youtube_music": 205},
+            "DE-Good": {"youtube": 215, "youtube_music": 225},
+        }
+        monkeypatch.setattr(
+            pm.runner.clash_client,
+            "ping_services",
+            lambda tag, timeout_ms=MAX_NODE_LATENCY_MS: ping_map[tag],
+        )
+
+        # 1st probe on active degraded node -> quarantined + immediately switches to NL-Good
+        r1 = pm.probe_node_health("CH-Degraded")
+        assert r1["checked"] is True and r1["healthy"] is False
+        assert r1["evicted"] is False
+        assert r1["switched_to"] == "NL-Good"
+        assert pm.current_node_tag == "NL-Good"
+        assert n1.pool_status == "quarantine"
+
+        # 2nd consecutive fail on CH-Degraded -> evicted from pool & persisted to Registry
+        r2 = pm.probe_node_health("CH-Degraded")
+        assert r2["evicted"] is True
+        assert [n.tag for n in pm.nodes] == ["NL-Good", "DE-Good"]
+        reloaded = ProxyManager(store=isolated_registry, auto_start=False)
+        assert [n.tag for n in reloaded.nodes] == ["NL-Good", "DE-Good"]
+
+        # Healthy probe via ProxySupervisor updates live latencies
+        sup = ProxySupervisor(proxy_manager=pm, probe_interval=1.5)
+        sup_res = sup.probe_once()
+        assert sup_res is not None and sup_res["healthy"] is True
+        assert sup_res["tag"] == "NL-Good"  # first probe prioritizes active node
+        assert n2.latency_yt == 195 and n2.latency_ytm == 205
+
+        # Offline outage protection: repeated total timeouts across distinct nodes must NOT wipe pool
+        for idx in range(4):
+            extra_node = ProxyNode(
+                tag=f"FR-Extra-{idx}", type="vless", server=f"185.20.20.{idx + 1}", server_port=443,
+                country="FR", actual_country="FR", latency_yt=200 + idx, latency_ytm=210 + idx,
+                available_services=["youtube", "youtube_music"], is_alive=True,
+            )
+            pm.nodes.append(extra_node)
+            ping_map[extra_node.tag] = {"youtube": None, "youtube_music": None}
+        ping_map["NL-Good"] = {"youtube": None, "youtube_music": None}
+        ping_map["DE-Good"] = {"youtube": None, "youtube_music": None}
+
+        offline_hits = 0
+        for _ in range(HEALTH_OFFLINE_STREAK + 3):
+            res_off = sup.probe_once()
+            if res_off and res_off.get("offline_suspected"):
+                offline_hits += 1
+        assert offline_hits >= 1
+        assert len(pm.nodes) == 6
+        assert pm._consecutive_global_fails >= HEALTH_OFFLINE_STREAK

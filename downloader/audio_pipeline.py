@@ -1193,6 +1193,21 @@ def _render_audio_filename(template: str, info: Dict[str, Any], ext: str) -> str
     return rel
 
 
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)", re.IGNORECASE)
+
+
+def _parse_content_range_total(header_val: Optional[str]) -> Optional[int]:
+    if not header_val:
+        return None
+    m = _CONTENT_RANGE_RE.search(str(header_val))
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
 def try_fast_ram_audio_pipeline(
     pre_extracted_info: Optional[Dict[str, Any]],
     format_id: str,
@@ -1354,13 +1369,28 @@ def try_fast_ram_audio_pipeline(
                 heartbeat_ceiling=ceiling,
             )
 
+    # YouTube CDN throttles un-ranged adaptive audio GETs to ~33 KB/s; chunked Range requests get full speed.
+    range_chunk_size = (2 * 1024 * 1024) if proxy_url else (4 * 1024 * 1024)
+    base_headers = {k: v for k, v in req_headers.items() if k.lower() != "range"}
+
+    def _open_range_response(start_byte: int, end_byte: int):
+        hdrs = dict(base_headers)
+        hdrs["Range"] = f"bytes={start_byte}-{end_byte}"
+        return sess.get(stream_url, headers=hdrs, proxies=proxies, stream=True, timeout=(10.0, 25.0))
+
     try:
-        resp = sess.get(stream_url, headers=req_headers, proxies=proxies, stream=True, timeout=(10.0, 25.0))
+        first_end = (min(est_dl_bytes, range_chunk_size) - 1) if est_dl_bytes > 0 else (range_chunk_size - 1)
+        resp = _open_range_response(0, max(0, first_end))
         if resp.status_code not in (200, 206):
             resp.close()
             return None
 
-        total_bytes = int(resp.headers.get("Content-Length") or est_dl_bytes or 0)
+        if resp.status_code == 206:
+            cr_total = _parse_content_range_total(resp.headers.get("Content-Range"))
+            total_bytes = cr_total or est_dl_bytes or int(resp.headers.get("Content-Length") or 0)
+        else:
+            total_bytes = int(resp.headers.get("Content-Length") or est_dl_bytes or 0)
+
         if total_bytes > 0 and not can_use_ram(max(total_bytes * 3, need_ram)):
             resp.close()
             return None
@@ -1368,18 +1398,103 @@ def try_fast_ram_audio_pipeline(
         t_dl_start = time.perf_counter()
         preset = get_mp3_preset(mp3_quality) if fmt_clean == "mp3" else None
         out_audio_bytes: Optional[bytes] = None
+        stream_errors: List[Exception] = []
+
+        def _iter_ranged_stream(first_resp, read_size: int):
+            nonlocal total_bytes
+            offset = 0
+            single_full = first_resp.status_code == 200
+            cur_resp = first_resp
+            try:
+                try:
+                    for piece in cur_resp.iter_content(chunk_size=read_size):
+                        if cancel_event and cancel_event.is_set():
+                            raise DownloadCancelledError("Загрузка отменена")
+                        if not piece:
+                            continue
+                        offset += len(piece)
+                        yield piece
+                finally:
+                    cur_resp.close()
+
+                if single_full:
+                    return
+
+                while total_bytes == 0 or offset < total_bytes:
+                    if cancel_event and cancel_event.is_set():
+                        raise DownloadCancelledError("Загрузка отменена")
+                    req_end = offset + range_chunk_size - 1
+                    if total_bytes > 0:
+                        req_end = min(req_end, total_bytes - 1)
+
+                    slice_done = False
+                    last_exc: Optional[Exception] = None
+                    for _attempt in range(3):
+                        if cancel_event and cancel_event.is_set():
+                            raise DownloadCancelledError("Загрузка отменена")
+                        req_start = offset
+                        expected_len = req_end - req_start + 1
+                        r_next = None
+                        got_in_slice = 0
+                        try:
+                            r_next = _open_range_response(req_start, req_end)
+                            if r_next.status_code == 416 and offset > 0:
+                                r_next.close()
+                                return
+                            if r_next.status_code != 206:
+                                st_code = r_next.status_code
+                                r_next.close()
+                                raise RuntimeError(f"Unexpected HTTP {st_code} for byte range {req_start}-{req_end}")
+                            if total_bytes == 0:
+                                parsed_tot = _parse_content_range_total(r_next.headers.get("Content-Range"))
+                                if parsed_tot:
+                                    total_bytes = parsed_tot
+                            try:
+                                resp_cl = int(r_next.headers.get("Content-Length") or 0)
+                            except (TypeError, ValueError):
+                                resp_cl = 0
+                            for piece in r_next.iter_content(chunk_size=read_size):
+                                if cancel_event and cancel_event.is_set():
+                                    raise DownloadCancelledError("Загрузка отменена")
+                                if not piece:
+                                    continue
+                                offset += len(piece)
+                                got_in_slice += len(piece)
+                                yield piece
+                            if got_in_slice == 0:
+                                return
+                            if resp_cl > 0 and got_in_slice < resp_cl:
+                                last_exc = RuntimeError(f"Truncated range slice ({got_in_slice}/{resp_cl}) at {offset}/{total_bytes}")
+                                continue
+                            if total_bytes == 0 and got_in_slice < expected_len:
+                                return
+                            slice_done = True
+                            break
+                        except DownloadCancelledError:
+                            raise
+                        except Exception as exc:
+                            last_exc = exc
+                        finally:
+                            if r_next is not None:
+                                try:
+                                    r_next.close()
+                                except Exception:
+                                    pass
+                    if not slice_done:
+                        raise last_exc or RuntimeError("Failed to fetch audio byte range")
+            except DownloadCancelledError:
+                raise
+            except Exception as exc:
+                stream_errors.append(exc)
+                raise
 
         if use_live_stream and preset is not None:
-            # TRUE STREAMING PIPELINE: HTTP chunks -> Named Pipe -> LAME -> MP3 bytes in RAM
+            # TRUE STREAMING PIPELINE: HTTP Range chunks -> Named Pipe -> LAME -> MP3 bytes in RAM
             lame_args = get_mp3_lame_args(mp3_quality)
             dl_state = {"downloaded": 0, "last_emit": 0.0}
 
             def _http_chunk_gen():
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if cancel_event and cancel_event.is_set():
-                        raise DownloadCancelledError("Загрузка отменена")
-                    if not chunk:
-                        continue
+                for chunk in _iter_ranged_stream(resp, read_size=65536):
                     dl_state["downloaded"] += len(chunk)
                     now = time.perf_counter()
                     if now - dl_state["last_emit"] >= 0.08:
@@ -1403,7 +1518,12 @@ def try_fast_ram_audio_pipeline(
                 capture_output=True,
                 cancel_event=cancel_event,
             )
-            resp.close()
+            if stream_errors:
+                logger.warning("Live stream range download failed, fallback to yt-dlp: %s", stream_errors[0])
+                return None
+            if total_bytes > 0 and dl_state["downloaded"] < total_bytes:
+                logger.warning("Live stream truncated (%d/%d), fallback to yt-dlp", dl_state["downloaded"], total_bytes)
+                return None
             if rc != 0 or not raw_mp3:
                 logger.warning("Live stream MP3 failed (rc=%s), fallback to yt-dlp: %s", rc, (err or "")[-200:])
                 return None
@@ -1415,16 +1535,11 @@ def try_fast_ram_audio_pipeline(
             else:
                 out_audio_bytes = raw_mp3
         else:
-            # Download entire stream into RAM buffer (0% -> 80%)
+            # Download entire stream into RAM buffer via chunked Range requests (0% -> 80%)
             dl_chunks: List[bytes] = []
             downloaded = 0
             last_emit = 0.0
-            for chunk in resp.iter_content(chunk_size=131072):
-                if cancel_event and cancel_event.is_set():
-                    resp.close()
-                    raise DownloadCancelledError("Загрузка отменена")
-                if not chunk:
-                    continue
+            for chunk in _iter_ranged_stream(resp, read_size=131072):
                 dl_chunks.append(chunk)
                 downloaded += len(chunk)
                 now = time.perf_counter()
@@ -1434,8 +1549,7 @@ def try_fast_ram_audio_pipeline(
                     spd = downloaded / dt
                     eta = int((total_bytes - downloaded) / spd) if (total_bytes > downloaded and spd > 0) else None
                     _emit_dl(downloaded, total_bytes, spd, eta, "Загрузка аудиопотока в RAM", pct_cap=80.0)
-            resp.close()
-            if downloaded == 0:
+            if downloaded == 0 or (total_bytes > 0 and downloaded < total_bytes):
                 return None
             raw_source = b"".join(dl_chunks)
             _emit_dl(downloaded, downloaded, downloaded / max(0.01, time.perf_counter() - t_dl_start), 0, "Загрузка аудиопотока завершена", pct_cap=80.0)
