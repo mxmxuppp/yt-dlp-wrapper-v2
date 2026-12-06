@@ -46,6 +46,7 @@ if sys.platform == "win32":
         "--install-all",
         "--uninstall-all",
         "--install-local",
+        "--refresh-integrations",
         "--status-integration",
         "--create-shortcut",
         "-h",
@@ -130,7 +131,7 @@ def _handle_integration_cli(args: list[str]) -> bool:
         "--install-autostart", "--uninstall-autostart",
         "--install-start-menu", "--uninstall-start-menu",
         "--install-all", "--uninstall-all",
-        "--install-local",
+        "--install-local", "--refresh-integrations",
         "--create-shortcut", "--status-integration",
     }
     if not any(a in integration_flags for a in args):
@@ -143,6 +144,7 @@ def _handle_integration_cli(args: list[str]) -> bool:
         set_start_menu_shortcut,
         create_desktop_shortcut,
         install_to_local_appdata,
+        refresh_existing_integrations,
         get_integration_info,
     )
 
@@ -152,6 +154,10 @@ def _handle_integration_cli(args: list[str]) -> bool:
             print(f"[Установка в LocalAppData] OK: {res['install_dir']}")
         except Exception as e:
             print(f"[Установка в LocalAppData] ОШИБКА: {e}")
+
+    if "--refresh-integrations" in args:
+        res = refresh_existing_integrations()
+        print(f"[Обновление интеграций Windows] {res}")
 
     if "--install-menu" in args or "--install-all" in args:
         ok = set_context_menu(True)

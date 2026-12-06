@@ -591,11 +591,18 @@ def build_apply_script_content(
         "    Write-Log \"Update applied successfully.\"",
         "}",
         "",
-        "# 5. Relaunch updated daemon (and UI if manual update)",
+        "# 5. Refresh Windows shortcuts/integrations to point at embedded runtime & relaunch daemon",
         "$pyw = Join-Path $TargetDir 'runtime\\pythonw.exe'",
         "if (-not (Test-Path -LiteralPath $pyw)) { $pyw = Join-Path $TargetDir 'runtime\\python.exe' }",
         "$mainPy = Join-Path $TargetDir 'main.py'",
         "if ((Test-Path -LiteralPath $pyw) -and (Test-Path -LiteralPath $mainPy)) {",
+        "    try {",
+        "        Write-Log \"Refreshing Windows integrations via $pyw\"",
+        "        $pRef = Start-Process -FilePath $pyw -ArgumentList @(\"`\"$mainPy`\"\", '--refresh-integrations') -WorkingDirectory $TargetDir -WindowStyle Hidden -PassThru",
+        "        if ($pRef) { $pRef.WaitForExit(10000) | Out-Null }",
+        "    } catch {",
+        "        Write-Log \"Refresh integrations warning: $_\"",
+        "    }",
         "    Write-Log \"Launching daemon: $pyw $mainPy --daemon\"",
         "    Start-Process -FilePath $pyw -ArgumentList @(\"`\"$mainPy`\"\", '--daemon') -WorkingDirectory $TargetDir -WindowStyle Hidden",
         "    if ($RelaunchUi) {",
@@ -642,7 +649,9 @@ def spawn_apply_script(
     script_path.write_text(content, encoding="utf-8-sig")
 
     if sys.platform == "win32":
-        creationflags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+        # NEVER combine CREATE_NO_WINDOW (0x08000000) with DETACHED_PROCESS (0x00000008):
+        # console apps like powershell.exe silently exit with rc=0 without running the script.
+        creationflags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         subprocess.Popen(
             [
                 "powershell.exe",
@@ -656,6 +665,9 @@ def spawn_apply_script(
                 str(script_path),
             ],
             cwd=str(update_root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             creationflags=creationflags,
             close_fds=True,
         )

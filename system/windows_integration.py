@@ -38,11 +38,10 @@ MENU_TEXT = "Открыть в yt-dlp-wrapper"
 
 
 def get_target_silent_executable(app_root: Optional[Path] = None) -> Path:
-    if app_root is not None:
-        base = Path(app_root).resolve()
-        for cand in (base / "runtime" / "pythonw.exe", base / "runtime" / "python.exe"):
-            if cand.is_file():
-                return cand
+    base = Path(app_root).resolve() if app_root is not None else get_project_root().resolve()
+    for cand in (base / "runtime" / "pythonw.exe", base / "runtime" / "python.exe"):
+        if cand.is_file():
+            return cand
     exe = Path(sys.executable).resolve()
     pw = exe.with_name("pythonw.exe")
     return pw if pw.exists() else exe
@@ -439,6 +438,12 @@ def install_to_local_appdata(
             elif item.is_file():
                 shutil.copy2(item, target_item)
 
+        # If installing from a dev checkout without root runtime/, reuse built dist runtime/ if available
+        if not (stage / "runtime" / "pythonw.exe").is_file():
+            dist_runtime = src / "dist" / "yt-dlp-wrapper-v2" / "runtime"
+            if (dist_runtime / "pythonw.exe").is_file():
+                shutil.copytree(dist_runtime, stage / "runtime", ignore=_install_ignore_copy)
+
         has_runtime = (stage / "runtime" / "pythonw.exe").is_file()
         if has_runtime:
             vbs = (
@@ -536,7 +541,7 @@ def spawn_launch_installed_app(
     script_path.write_text("\r\n".join(lines), encoding="utf-8-sig")
 
     if sys.platform == "win32":
-        creationflags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+        creationflags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         subprocess.Popen(
             [
                 "powershell.exe",
@@ -550,10 +555,36 @@ def spawn_launch_installed_app(
                 str(script_path),
             ],
             cwd=str(tmp_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             creationflags=creationflags,
             close_fds=True,
         )
     return script_path
+
+
+def refresh_existing_integrations(app_root: Optional[Path] = None) -> Dict[str, bool]:
+    """
+    Re-points any currently enabled Windows integrations (Start Menu, Autostart, Context Menu,
+    Desktop shortcut) to app_root (or current project root) using its embedded runtime\\pythonw.exe.
+    """
+    updated: Dict[str, bool] = {}
+    if sys.platform != "win32":
+        return updated
+    target_root = Path(app_root).resolve() if app_root is not None else get_project_root().resolve()
+
+    if get_start_menu_shortcut_path().is_file():
+        updated["start_menu"] = set_start_menu_shortcut(True, app_root=target_root)
+    auto_raw, _ = get_autostart_status()
+    if auto_raw:
+        updated["autostart"] = set_autostart(True, app_root=target_root)
+    ctx_raw, _ = get_context_menu_status()
+    if ctx_raw:
+        updated["context_menu"] = set_context_menu(True, app_root=target_root)
+    if has_desktop_shortcut():
+        updated["desktop_shortcut"] = create_desktop_shortcut(app_root=target_root)
+    return updated
 
 
 def cleanup_local_appdata(
@@ -661,10 +692,18 @@ def get_integration_info() -> Dict[str, Any]:
     auto_raw, auto_cmd = get_autostart_status()
     ctx_raw, ctx_cmd = get_context_menu_status()
     install_dir = get_local_install_dir()
+    silent_exe = get_target_silent_executable()
+    proj_root = get_project_root().resolve()
+    uses_embedded = (proj_root / "runtime") in silent_exe.parents
+    mode_lbl = (
+        f"Embedded Runtime {sys.version_info.major}.{sys.version_info.minor} (runtime\\pythonw.exe)"
+        if uses_embedded
+        else f"Python {sys.version_info.major}.{sys.version_info.minor} (pythonw.exe)"
+    )
     return {
-        "mode_label": f"Python {sys.version_info.major}.{sys.version_info.minor} (pythonw.exe)",
+        "mode_label": mode_lbl,
         "main_py": str(get_main_py_path()),
-        "silent_executable": str(get_target_silent_executable()),
+        "silent_executable": str(silent_exe),
         "autostart_enabled": is_autostart_enabled(),
         "autostart_raw_enabled": auto_raw,
         "autostart_command": auto_cmd,

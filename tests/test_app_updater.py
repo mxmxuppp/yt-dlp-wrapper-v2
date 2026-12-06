@@ -226,7 +226,52 @@ class TestAppUpdater:
         assert "/MIR" in script
         assert "$WaitPid    = 12345" in script
         assert "$RelaunchUi = $true" in script
+        assert "--refresh-integrations" in script
         assert "--daemon" in script
+
+    def test_powershell_spawn_flags_actually_execute_script(self, tmp_path):
+        import subprocess
+        import sys
+
+        if sys.platform != "win32":
+            pytest.skip("Windows-only PowerShell spawn regression test")
+
+        marker = tmp_path / "ran.txt"
+        ps = tmp_path / "probe.ps1"
+        ps.write_text(f"Set-Content -LiteralPath '{marker}' -Value 'OK'\n", encoding="utf-8-sig")
+
+        proc = subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(ps),
+            ],
+            cwd=str(tmp_path),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000 | 0x00000200,
+            close_fds=True,
+        )
+        assert proc.wait(timeout=15) == 0
+        assert marker.is_file() and marker.read_text(encoding="utf-8").strip() == "OK"
+
+    def test_get_target_silent_executable_prefers_embedded_runtime(self, tmp_path, monkeypatch):
+        from system import windows_integration as wi
+
+        fake_root = tmp_path / "portable_app"
+        (fake_root / "runtime").mkdir(parents=True)
+        emb = fake_root / "runtime" / "pythonw.exe"
+        emb.write_bytes(b"MZ-fake")
+
+        monkeypatch.setattr(wi, "get_project_root", lambda: fake_root)
+        assert wi.get_target_silent_executable() == emb.resolve()
 
     def test_supervisor_gating_and_toggle(self, monkeypatch):
         store = _make_isolated_store("appupd_sup")
