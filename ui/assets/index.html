@@ -609,7 +609,7 @@
       <div class="terminal-status-box">
         <div class="status-line">
           <span class="status-key">Программа (GitHub):</span>
-          <span id="appupd-status-current" class="cyan-text">-</span>
+          <span><span id="appupd-status-current" class="cyan-text">-</span> <span class="green-text">[Авто: ВКЛ, раз в 1ч]</span></span>
         </div>
         <div class="status-line">
           <span class="status-key">Последний релиз:</span>
@@ -647,33 +647,29 @@
       </div>
 
       <div class="settings-list">
-        <div class="setting-row clickable" id="row-appupd-auto">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.4"/></svg><span class="cyan-text">[1]</span> Автообновление программы (каждый час):</span>
-          <button id="btn-appupd-auto" class="bracket-toggle">[ ВКЛ ]</button>
-        </div>
         <div class="setting-row clickable" id="row-appupd-check">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span class="cyan-text">[2]</span> Проверить обновления программы:</span>
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span class="cyan-text">[1]</span> Проверить обновления программы:</span>
           <span class="cyan-text">Запросить GitHub</span>
         </div>
         <div class="setting-row clickable" id="row-appupd-update">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[3]</span> Обновить программу сейчас:</span>
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[2]</span> Обновить программу сейчас:</span>
           <span id="val-appupd-action" class="green-text">Скачать и перезапустить</span>
         </div>
         <div class="settings-danger-divider"></div>
         <div class="setting-row clickable" id="row-ytdlp-auto">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.4"/></svg><span class="cyan-text">[4]</span> Автообновление yt-dlp при простое (раз в 24ч):</span>
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.4"/></svg><span class="cyan-text">[3]</span> Автообновление yt-dlp при простое (раз в 24ч):</span>
           <button id="btn-ytdlp-auto" class="bracket-toggle">[ ВКЛ ]</button>
         </div>
         <div class="setting-row clickable" id="row-ytdlp-check">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span class="cyan-text">[5]</span> Проверить обновления yt-dlp:</span>
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span class="cyan-text">[4]</span> Проверить обновления yt-dlp:</span>
           <span class="cyan-text">Запросить PyPI</span>
         </div>
         <div class="setting-row clickable" id="row-ytdlp-update">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[6]</span> Обновить yt-dlp сейчас:</span>
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[5]</span> Обновить yt-dlp сейчас:</span>
           <span id="val-ytdlp-update-action" class="green-text">Скачать и проверить</span>
         </div>
         <div class="setting-row clickable hidden" id="row-ytdlp-rollback">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5H10.5a3 3 0 1 1 0 6H6"/><path d="M6.5 4L4 6.5 6.5 9"/></svg><span class="yellow-text">[7]</span> Откатить yt-dlp к встроенной версии:</span>
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5H10.5a3 3 0 1 1 0 6H6"/><path d="M6.5 4L4 6.5 6.5 9"/></svg><span class="yellow-text">[6]</span> Откатить yt-dlp к встроенной версии:</span>
           <span id="val-ytdlp-bundled" class="dim-text">-</span>
         </div>
       </div>

@@ -233,10 +233,11 @@ class TestAppUpdater:
             store.set_int("Settings", "AppLastCheckTs", int(time.time()) - APP_CHECK_INTERVAL - 10)
             assert sup.can_auto_update() is True
 
-            # Toggled off -> disabled
+            # Auto-update is always enabled and cannot be disabled
+            store.set_bool("Settings", "AppAutoUpdate", False)
             st = sup.toggle_auto_update()
-            assert st["auto_update"] is False
-            assert sup.can_auto_update() is False
+            assert st["auto_update"] is True
+            assert sup.can_auto_update() is True
             assert st["current_version"] == APP_VERSION
             assert APP_CHECK_INTERVAL == 3600
         finally:

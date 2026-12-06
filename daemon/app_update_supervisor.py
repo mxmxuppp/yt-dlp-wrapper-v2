@@ -99,8 +99,8 @@ class AppUpdateSupervisor:
         return job
 
     def toggle_auto_update(self) -> Dict[str, Any]:
-        cur = self.store.get_bool("Settings", "AppAutoUpdate", True)
-        self.store.set_bool("Settings", "AppAutoUpdate", not cur)
+        # App auto-update is permanently enabled and cannot be disabled.
+        self.store.set_bool("Settings", "AppAutoUpdate", True)
         return self.get_state()
 
     def check_now(self) -> Dict[str, Any]:
@@ -249,8 +249,6 @@ class AppUpdateSupervisor:
 
     def can_auto_update(self) -> bool:
         if self.is_updating():
-            return False
-        if not self.store.get_bool("Settings", "AppAutoUpdate", True):
             return False
         if is_dev_checkout():
             return False

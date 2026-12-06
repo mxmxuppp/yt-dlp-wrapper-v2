@@ -233,7 +233,6 @@
     appupdStatusChecked: document.getElementById('appupd-status-checked'),
     appupdDevNote: document.getElementById('appupd-dev-note'),
     appupdIndicator: document.getElementById('appupd-indicator'),
-    btnAppupdAuto: document.getElementById('btn-appupd-auto'),
     valAppupdAction: document.getElementById('val-appupd-action'),
 
     tuiPromptOverlay: document.getElementById('tui-prompt-overlay'),
@@ -2483,7 +2482,6 @@
       el.appupdStatusLatest.className = 'dim-text';
     }
     el.appupdStatusChecked.textContent = s.last_checked_at || 'Не проверялась';
-    updateToggleBtn(el.btnAppupdAuto, s.auto_update !== false);
 
     if (el.appupdDevNote) {
       el.appupdDevNote.classList.toggle('hidden', !s.is_dev_checkout);
@@ -2503,12 +2501,6 @@
     scheduleWindowHeightSync(false);
   }
 
-  const rowAppupdAuto = document.getElementById('row-appupd-auto');
-  if (rowAppupdAuto) {
-    rowAppupdAuto.addEventListener('click', async () => {
-      renderAppUpdateUI(await window.pywebview.api.toggle_app_auto_update());
-    });
-  }
   const rowAppupdCheck = document.getElementById('row-appupd-check');
   if (rowAppupdCheck) {
     rowAppupdCheck.addEventListener('click', async () => {
@@ -2948,13 +2940,12 @@
       else if (k === '5') document.getElementById('row-win-install-local').click();
       else if (k === '6') document.getElementById('row-win-full-reset').click();
     } else if (active === el.screenSettingsUpdates) {
-      if (k === '1') document.getElementById('row-appupd-auto').click();
-      else if (k === '2') document.getElementById('row-appupd-check').click();
-      else if (k === '3') document.getElementById('row-appupd-update').click();
-      else if (k === '4') document.getElementById('row-ytdlp-auto').click();
-      else if (k === '5') document.getElementById('row-ytdlp-check').click();
-      else if (k === '6') document.getElementById('row-ytdlp-update').click();
-      else if (k === '7' && el.rowYtdlpRollback && !el.rowYtdlpRollback.classList.contains('hidden')) {
+      if (k === '1') document.getElementById('row-appupd-check').click();
+      else if (k === '2') document.getElementById('row-appupd-update').click();
+      else if (k === '3') document.getElementById('row-ytdlp-auto').click();
+      else if (k === '4') document.getElementById('row-ytdlp-check').click();
+      else if (k === '5') document.getElementById('row-ytdlp-update').click();
+      else if (k === '6' && el.rowYtdlpRollback && !el.rowYtdlpRollback.classList.contains('hidden')) {
         el.rowYtdlpRollback.click();
       }
     }

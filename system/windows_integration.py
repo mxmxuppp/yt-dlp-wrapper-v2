@@ -513,7 +513,7 @@ def spawn_launch_installed_app(
     def _psq(s: str) -> str:
         return "'" + str(s).replace("'", "''") + "'"
 
-    ui_args = f'@("`"{main_py}`"", "--settings")' if open_settings else f'@("`"{main_py}`"")'
+    ui_args = '@("`"$MainPy`"", "--settings")' if open_settings else '@("`"$MainPy`"")'
     lines = [
         "$ErrorActionPreference = 'SilentlyContinue'",
         f"$WaitPid = {int(wait_pid if wait_pid is not None else os.getpid())}",

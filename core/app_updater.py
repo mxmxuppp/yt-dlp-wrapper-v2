@@ -217,7 +217,6 @@ def parse_github_release(payload: Dict[str, Any]) -> Optional[AppRelease]:
 def get_app_update_state(store: Optional[RegistryStore] = None) -> Dict[str, Any]:
     """Returns pure metadata about current vs latest GitHub Release without network I/O."""
     reg = store or get_registry_store()
-    auto_update = reg.get_bool("Settings", "AppAutoUpdate", True)
     last_check_ts = reg.get_int("Settings", "AppLastCheckTs", 0)
     latest_ver = reg.get_str("Settings", "AppLatestVersion", "")
     latest_url = reg.get_str("Settings", "AppLatestReleaseUrl", "")
@@ -231,7 +230,7 @@ def get_app_update_state(store: Optional[RegistryStore] = None) -> Dict[str, Any
         "latest_version": latest_ver,
         "latest_url": latest_url,
         "update_available": is_newer_app_version(latest_ver, APP_VERSION) if latest_ver else False,
-        "auto_update": auto_update,
+        "auto_update": True,
         "last_check_ts": last_check_ts,
         "last_checked_at": last_checked_str,
         "is_dev_checkout": is_dev_checkout(),
