@@ -46,8 +46,9 @@ from .subscription import fetch_subscription_text, parse_nodes_universal
 
 PROXY_SECTION = "Proxy"
 DEFAULT_SUB_URL = DEFAULT_SUBSCRIPTION_URL
-MAX_NODE_LATENCY_MS = 500
-HEALTH_EVICT_FAIL_STREAK = 2
+MAX_NODE_LATENCY_MS = 500           # strict admission cap during full subscription sync
+HEALTH_PROBE_MAX_LATENCY_MS = 1200  # background health hysteresis cap (avoids cold-TLS false timeouts)
+HEALTH_EVICT_FAIL_STREAK = 4        # consecutive probe failures required before permanent eviction
 HEALTH_OFFLINE_STREAK = 5
 
 GOOGLE_SW_DATA_URLS = [
@@ -341,8 +342,8 @@ class ProxyManager:
                         node = ProxyNode.from_compact_dict(item)
                         if not (node.server and node.server_port > 0 and not is_cloudflare_or_anycast(node)):
                             continue
-                        if (node.latency_yt is not None and node.latency_yt > MAX_NODE_LATENCY_MS) or (
-                            node.latency_ytm is not None and node.latency_ytm > MAX_NODE_LATENCY_MS
+                        if (node.latency_yt is not None and node.latency_yt > HEALTH_PROBE_MAX_LATENCY_MS) or (
+                            node.latency_ytm is not None and node.latency_ytm > HEALTH_PROBE_MAX_LATENCY_MS
                         ):
                             continue
                         self.nodes.append(node)
@@ -359,7 +360,12 @@ class ProxyManager:
             return self._save_locked()
 
     def _save_locked(self) -> int:
-        working_only = self._filter_working_locked(self.nodes, strict=False)
+        working_only = self._filter_working_locked(
+            self.nodes,
+            strict=False,
+            max_latency_ms=HEALTH_PROBE_MAX_LATENCY_MS,
+            include_quarantined=True,
+        )
         compact_list = [n.to_compact_dict() for n in working_only]
 
         self.store.set_bool(PROXY_SECTION, "Enabled", self.enabled)
@@ -419,6 +425,7 @@ class ProxyManager:
         nodes: List[ProxyNode],
         strict: bool = True,
         max_latency_ms: Optional[int] = MAX_NODE_LATENCY_MS,
+        include_quarantined: bool = False,
     ) -> List[ProxyNode]:
         host_c = self._host_country
         out: List[ProxyNode] = []
@@ -426,7 +433,9 @@ class ProxyManager:
         for n in nodes:
             if not (n.is_alive and n.is_active):
                 continue
-            if n.pool_status in ("quarantine", "host_egress_match"):
+            if n.pool_status == "host_egress_match":
+                continue
+            if not include_quarantined and n.pool_status == "quarantine":
                 continue
             if is_cloudflare_or_anycast(n):
                 continue
@@ -450,7 +459,8 @@ class ProxyManager:
 
     def get_working_nodes(self, strict: bool = True) -> List[ProxyNode]:
         with self._lock:
-            return self._filter_working_locked(self.nodes, strict=strict)
+            cap = MAX_NODE_LATENCY_MS if strict else HEALTH_PROBE_MAX_LATENCY_MS
+            return self._filter_working_locked(self.nodes, strict=strict, max_latency_ms=cap)
 
     def get_node(self, tag: str) -> Optional[ProxyNode]:
         with self._lock:
@@ -737,16 +747,29 @@ class ProxyManager:
         with self._lock:
             return [n.tag for n in self.nodes]
 
+    def get_healthy_node_count(self) -> int:
+        with self._lock:
+            return sum(
+                1 for n in self.nodes
+                if n.is_alive and n.is_active and n.pool_status != "quarantine"
+            )
+
     def probe_node_health(
         self,
         tag: str,
-        max_latency_ms: int = MAX_NODE_LATENCY_MS,
+        max_latency_ms: int = HEALTH_PROBE_MAX_LATENCY_MS,
     ) -> Dict[str, Any]:
         """
         Lightweight background health check for a single node via Clash API (no port changes, no restart).
+        Uses hysteresis (HEALTH_PROBE_MAX_LATENCY_MS > MAX_NODE_LATENCY_MS) so normal cold-TLS jitter
+        never evicts healthy nodes:
         - Updates live YT/YTM latencies on success and clears quarantine.
-        - On 1st failure: quarantines the node and immediately switches away if it is active.
-        - On 2nd consecutive failure: evicts dead/slow (> max_latency_ms) node from pool and persists.
+        - If the active node degrades into (MAX_NODE_LATENCY_MS, max_latency_ms], switches to a faster
+          available node without quarantining or evicting it.
+        - On transient failures (< HEALTH_EVICT_FAIL_STREAK): switches away if active, keeps last valid
+          latencies intact, and quarantines only when repeated or unreachable.
+        - On HEALTH_EVICT_FAIL_STREAK consecutive failures: evicts dead/unresponsive node (never wiping
+          the last remaining node so low-pool resync can replenish cleanly).
         - Protects the pool from being wiped during local network outages (HEALTH_OFFLINE_STREAK).
         """
         out: Dict[str, Any] = {
@@ -780,7 +803,6 @@ class ProxyManager:
         out["ytm"] = ytm
 
         need_switch = False
-        need_stop = False
         evicted = False
 
         with self._lock:
@@ -800,11 +822,23 @@ class ProxyManager:
                 node.is_active = True
                 node.pool_status = "available"
                 self._health_dirty = True
+                if tag == self.current_node_tag and max(yt, ytm) > MAX_NODE_LATENCY_MS:
+                    has_faster = any(
+                        n.tag != tag
+                        and n.is_alive
+                        and n.is_active
+                        and n.pool_status != "quarantine"
+                        and n.latency_ms is not None
+                        and n.latency_ms <= MAX_NODE_LATENCY_MS
+                        for n in self.nodes
+                    )
+                    if has_faster:
+                        need_switch = True
             else:
                 if yt is None and ytm is None:
                     self._consecutive_global_fails += 1
                 else:
-                    # Node responded (just too slow), so local internet is up.
+                    # Node responded (partial or slow), so local internet is up.
                     self._consecutive_global_fails = 0
 
                 if self._consecutive_global_fails >= HEALTH_OFFLINE_STREAK:
@@ -813,8 +847,6 @@ class ProxyManager:
 
                 streak = self._node_fail_streaks.get(tag, 0) + 1
                 self._node_fail_streaks[tag] = streak
-                node.latency_yt = yt
-                node.latency_ytm = ytm
 
                 other_healthy = [
                     n for n in self.nodes
@@ -822,13 +854,14 @@ class ProxyManager:
                 ]
 
                 if streak < HEALTH_EVICT_FAIL_STREAK:
-                    if other_healthy:
+                    is_total_timeout = yt is None and ytm is None
+                    if other_healthy and (tag == self.current_node_tag or streak >= 2 or is_total_timeout):
                         node.pool_status = "quarantine"
                     if tag == self.current_node_tag and other_healthy:
                         need_switch = True
                 else:
-                    can_evict = len(self.nodes) > 1 or self._consecutive_global_fails == 0
-                    if can_evict:
+                    # Never evict the last surviving node; let low-pool resync replace the pool cleanly.
+                    if len(self.nodes) > 1:
                         node.is_alive = False
                         node.is_active = False
                         self.nodes = [n for n in self.nodes if n.tag != tag]
@@ -836,11 +869,7 @@ class ProxyManager:
                         evicted = True
                         self._health_dirty = True
                         if tag == self.current_node_tag:
-                            if self.nodes:
-                                need_switch = True
-                            else:
-                                self.current_node_tag = None
-                                need_stop = True
+                            need_switch = True
 
         if need_switch:
             switched = self.auto_select_fastest("youtube")
@@ -849,8 +878,6 @@ class ProxyManager:
                 if self.switch_to_node(fallback_tag):
                     switched = fallback_tag
             out["switched_to"] = switched
-        elif need_stop:
-            self.stop()
 
         if evicted:
             out["evicted"] = True

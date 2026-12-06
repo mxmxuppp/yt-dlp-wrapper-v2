@@ -2,8 +2,9 @@
 """
 daemon/proxy_supervisor.py
 Background supervisor for the single daemon-owned ProxyManager:
-- Continuous background node health pinging (~0.67 nodes/sec, within 0.5-1 node/sec):
-  evicts dead/slow (> MAX_NODE_LATENCY_MS) nodes and auto-switches away from degraded active nodes.
+- Gentle background node health pinging (~1 node / 5s) with latency hysteresis
+  (HEALTH_PROBE_MAX_LATENCY_MS = 1200ms) and anti-double-hit protection:
+  evicts only persistently dead/broken nodes and smoothly switches away from degraded active nodes.
 - 4-hour periodic full subscription sync when 0 active downloads & >= 15 min idle
   (plus low-pool resync when healthy nodes drop below MIN_HEALTHY_POOL_RESYNC).
 - Trims working set after full sync.
@@ -16,19 +17,19 @@ import logging
 import threading
 from typing import Optional, Callable
 
-from network.proxy_manager import ProxyManager, MAX_NODE_LATENCY_MS
+from network.proxy_manager import ProxyManager, HEALTH_PROBE_MAX_LATENCY_MS
 
 logger = logging.getLogger("daemon.proxy_supervisor")
 
 PROXY_SYNC_INTERVAL = 4 * 3600       # 4 hours
 USER_INACTIVITY_THRESHOLD = 15 * 60  # 15 minutes
-HEALTH_PROBE_INTERVAL = 1.5          # ~0.67 nodes/sec (between 0.5 and 1.0 node/sec)
-HEALTH_OFFLINE_BACKOFF = 8.0         # pause briefly when local network appears offline
+HEALTH_PROBE_INTERVAL = 5.0          # gentle cadence (~12 probes/min) to avoid hammering free nodes
+HEALTH_OFFLINE_BACKOFF = 10.0        # pause briefly when local network appears offline
 HEALTH_FLUSH_INTERVAL = 60.0         # persist refreshed latencies at most once per minute
-CURRENT_NODE_RECHECK_EVERY = 8       # prioritize active node every N probes (~12s)
+CURRENT_NODE_RECHECK_EVERY = 6       # prioritize active node every N probes (~30s)
 SYNC_CHECK_INTERVAL = 30.0           # check periodic sync eligibility every 30s
-MIN_HEALTHY_POOL_RESYNC = 3          # trigger early resync if live pool shrinks below 3
-LOW_POOL_SYNC_COOLDOWN = 15 * 60     # avoid rapid GitHub refetch loops if subscription is empty
+MIN_HEALTHY_POOL_RESYNC = 3          # trigger early resync if healthy pool shrinks below 3
+LOW_POOL_SYNC_COOLDOWN = 5 * 60      # avoid rapid GitHub refetch loops if subscription is empty
 
 
 class ProxySupervisor:
@@ -39,7 +40,7 @@ class ProxySupervisor:
         on_status_change: Optional[Callable[[], None]] = None,
         on_after_work: Optional[Callable[[], None]] = None,
         probe_interval: float = HEALTH_PROBE_INTERVAL,
-        max_latency_ms: int = MAX_NODE_LATENCY_MS,
+        max_latency_ms: int = HEALTH_PROBE_MAX_LATENCY_MS,
     ):
         self.pm = proxy_manager
         self.active_downloads_fn = active_downloads_fn
@@ -55,6 +56,7 @@ class ProxySupervisor:
         self._last_low_pool_sync_time: float = 0.0
         self._probe_index: int = 0
         self._probes_since_current: int = CURRENT_NODE_RECHECK_EVERY
+        self._last_probed_tag: Optional[str] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
@@ -94,7 +96,7 @@ class ProxySupervisor:
             return False
         if self.pm._consecutive_global_fails > 0:
             return False
-        if len(self.pm.get_node_tags_snapshot()) >= MIN_HEALTHY_POOL_RESYNC:
+        if self.pm.get_healthy_node_count() >= MIN_HEALTHY_POOL_RESYNC:
             return False
         return (time.time() - self._last_low_pool_sync_time) >= LOW_POOL_SYNC_COOLDOWN
 
@@ -103,13 +105,24 @@ class ProxySupervisor:
         if not tags:
             return None
         curr_tag = self.pm.current_node_tag
-        if curr_tag and curr_tag in tags and self._probes_since_current >= CURRENT_NODE_RECHECK_EVERY:
+        if (
+            curr_tag
+            and curr_tag in tags
+            and self._probes_since_current >= CURRENT_NODE_RECHECK_EVERY
+            and (len(tags) == 1 or curr_tag != self._last_probed_tag)
+        ):
             self._probes_since_current = 0
+            self._last_probed_tag = curr_tag
             return curr_tag
         self._probes_since_current += 1
         idx = self._probe_index % len(tags)
+        chosen = tags[idx]
+        if len(tags) > 1 and chosen == self._last_probed_tag:
+            idx = (idx + 1) % len(tags)
+            chosen = tags[idx]
         self._probe_index = (idx + 1) % len(tags)
-        return tags[idx]
+        self._last_probed_tag = chosen
+        return chosen
 
     def probe_once(self) -> Optional[dict]:
         """Runs a single background health probe against the next node in round-robin order."""
@@ -173,14 +186,20 @@ class ProxySupervisor:
                         self.last_sync_time = time.time()
                         self._probe_index = 0
                         self._probes_since_current = CURRENT_NODE_RECHECK_EVERY
+                        self._last_probed_tag = None
                         if callable(self.on_status_change):
                             self.on_status_change()
                         if callable(self.on_after_work):
                             self.on_after_work()
                         logger.info("Фоновая синхронизация прокси завершена: %s", res)
 
-                # 2. Continuous background health check (~0.67 nodes/sec)
-                if self.pm.enabled and self.pm.is_running and not self.pm.is_syncing:
+                # 2. Gentle background health check (paused while downloading)
+                if (
+                    self.pm.enabled
+                    and self.pm.is_running
+                    and not self.pm.is_syncing
+                    and self._active_downloads() == 0
+                ):
                     probe_res = self.probe_once()
                     if probe_res and probe_res.get("offline_suspected"):
                         wait_sec = HEALTH_OFFLINE_BACKOFF

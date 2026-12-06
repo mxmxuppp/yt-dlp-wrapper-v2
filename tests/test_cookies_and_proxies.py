@@ -454,7 +454,7 @@ class TestProxyManagerCompressionAndBehavior:
         assert check_outbound_country(proxy_url=None) == (None, "213.230.78.170")
 
     def test_strict_latency_cap_filters_slow_nodes_on_ping_save_and_load(self, isolated_registry: RegistryStore, monkeypatch):
-        from network.proxy_manager import MAX_NODE_LATENCY_MS
+        from network.proxy_manager import MAX_NODE_LATENCY_MS, HEALTH_PROBE_MAX_LATENCY_MS
 
         pm = ProxyManager(store=isolated_registry, auto_start=False)
         fast = ProxyNode(
@@ -483,7 +483,7 @@ class TestProxyManagerCompressionAndBehavior:
         )
         pm.nodes = [fast, slow]
 
-        # ping_node_services strictly rejects delays > MAX_NODE_LATENCY_MS
+        # ping_node_services strictly rejects delays > MAX_NODE_LATENCY_MS during sync admission
         monkeypatch.setattr(
             pm.runner.clash_client,
             "ping_services",
@@ -496,20 +496,34 @@ class TestProxyManagerCompressionAndBehavior:
         assert fast.is_alive is True
         assert slow.is_alive is False
 
-        # Even if a legacy >MAX_NODE_LATENCY_MS entry exists in Registry, load() drops it
+        # load() drops legacy entries above HEALTH_PROBE_MAX_LATENCY_MS while keeping hysteresis-band nodes
         isolated_registry.set_compressed_json(
             "Proxy",
             "NodesCache",
             [
                 {"t": "NL-Fast", "y": "vless", "s": "185.20.10.1", "p": 443, "c": "NL", "ly": 210, "lm": 240},
-                {"t": "JP-Slow", "y": "shadowsocks", "s": "8.216.9.151", "p": 443, "c": "JP", "ly": 910, "lm": 950},
+                {"t": "DE-Jitter", "y": "vless", "s": "185.20.10.2", "p": 443, "c": "DE", "ly": 650, "lm": 620},
+                {
+                    "t": "JP-Slow",
+                    "y": "shadowsocks",
+                    "s": "8.216.9.151",
+                    "p": 443,
+                    "c": "JP",
+                    "ly": HEALTH_PROBE_MAX_LATENCY_MS + 200,
+                    "lm": HEALTH_PROBE_MAX_LATENCY_MS + 250,
+                },
             ],
         )
         pm_reloaded = ProxyManager(store=isolated_registry, auto_start=False)
-        assert [n.tag for n in pm_reloaded.nodes] == ["NL-Fast"]
+        assert [n.tag for n in pm_reloaded.nodes] == ["NL-Fast", "DE-Jitter"]
 
     def test_background_health_probe_switches_evicts_and_protects_offline(self, isolated_registry: RegistryStore, monkeypatch):
-        from network.proxy_manager import MAX_NODE_LATENCY_MS, HEALTH_OFFLINE_STREAK
+        from network.proxy_manager import (
+            MAX_NODE_LATENCY_MS,
+            HEALTH_PROBE_MAX_LATENCY_MS,
+            HEALTH_EVICT_FAIL_STREAK,
+            HEALTH_OFFLINE_STREAK,
+        )
         from daemon.proxy_supervisor import ProxySupervisor
 
         pm = ProxyManager(store=isolated_registry, auto_start=False)
@@ -537,37 +551,57 @@ class TestProxyManagerCompressionAndBehavior:
         monkeypatch.setattr(pm.runner.clash_client, "select_proxy", lambda tag, selector="GLOBAL": True)
 
         ping_map = {
-            "CH-Degraded": {"youtube": 950, "youtube_music": 960},
+            "CH-Degraded": {"youtube": HEALTH_PROBE_MAX_LATENCY_MS + 300, "youtube_music": HEALTH_PROBE_MAX_LATENCY_MS + 350},
             "NL-Good": {"youtube": 195, "youtube_music": 205},
             "DE-Good": {"youtube": 215, "youtube_music": 225},
         }
         monkeypatch.setattr(
             pm.runner.clash_client,
             "ping_services",
-            lambda tag, timeout_ms=MAX_NODE_LATENCY_MS: ping_map[tag],
+            lambda tag, timeout_ms=HEALTH_PROBE_MAX_LATENCY_MS: ping_map[tag],
         )
 
-        # 1st probe on active degraded node -> quarantined + immediately switches to NL-Good
+        # 1st probe on active degraded node -> quarantined + immediately switches to NL-Good, NOT wiped from Registry
         r1 = pm.probe_node_health("CH-Degraded")
         assert r1["checked"] is True and r1["healthy"] is False
         assert r1["evicted"] is False
         assert r1["switched_to"] == "NL-Good"
         assert pm.current_node_tag == "NL-Good"
         assert n1.pool_status == "quarantine"
+        pm.flush_health_changes(force=True)
+        reloaded_mid = ProxyManager(store=isolated_registry, auto_start=False)
+        assert "CH-Degraded" in [n.tag for n in reloaded_mid.nodes]
 
-        # 2nd consecutive fail on CH-Degraded -> evicted from pool & persisted to Registry
-        r2 = pm.probe_node_health("CH-Degraded")
-        assert r2["evicted"] is True
+        # Intermediate consecutive failures do not evict prematurely
+        for _ in range(HEALTH_EVICT_FAIL_STREAK - 2):
+            rm = pm.probe_node_health("CH-Degraded")
+            assert rm["evicted"] is False
+
+        # Final consecutive fail -> evicted from pool & persisted to Registry
+        r_evict = pm.probe_node_health("CH-Degraded")
+        assert r_evict["evicted"] is True
         assert [n.tag for n in pm.nodes] == ["NL-Good", "DE-Good"]
         reloaded = ProxyManager(store=isolated_registry, auto_start=False)
         assert [n.tag for n in reloaded.nodes] == ["NL-Good", "DE-Good"]
 
-        # Healthy probe via ProxySupervisor updates live latencies
+        # Hysteresis: active node spiking into (MAX_NODE_LATENCY_MS, HEALTH_PROBE_MAX_LATENCY_MS]
+        # smoothly switches to a faster node without quarantining or evicting it
+        ping_map["NL-Good"] = {"youtube": MAX_NODE_LATENCY_MS + 180, "youtube_music": MAX_NODE_LATENCY_MS + 150}
+        r_hyst = pm.probe_node_health("NL-Good")
+        assert r_hyst["healthy"] is True
+        assert r_hyst["evicted"] is False
+        assert r_hyst["switched_to"] == "DE-Good"
+        assert n2.pool_status == "available"
+        assert len(pm.nodes) == 2
+
+        # Restore NL-Good fast latency and verify ProxySupervisor anti-double-hit & healthy probing
+        ping_map["NL-Good"] = {"youtube": 195, "youtube_music": 205}
         sup = ProxySupervisor(proxy_manager=pm, probe_interval=1.5)
         sup_res = sup.probe_once()
         assert sup_res is not None and sup_res["healthy"] is True
-        assert sup_res["tag"] == "NL-Good"  # first probe prioritizes active node
-        assert n2.latency_yt == 195 and n2.latency_ytm == 205
+        assert sup_res["tag"] == "DE-Good"  # first probe prioritizes active node
+        sup_res2 = sup.probe_once()
+        assert sup_res2 is not None and sup_res2["tag"] != sup_res["tag"]  # never double-hits same node back-to-back
 
         # Offline outage protection: repeated total timeouts across distinct nodes must NOT wipe pool
         for idx in range(4):
@@ -589,3 +623,14 @@ class TestProxyManagerCompressionAndBehavior:
         assert offline_hits >= 1
         assert len(pm.nodes) == 6
         assert pm._consecutive_global_fails >= HEALTH_OFFLINE_STREAK
+
+        # Last-node preservation: single remaining node is never evicted even on repeated failures
+        pm.nodes = [n2]
+        pm.current_node_tag = n2.tag
+        pm._consecutive_global_fails = 0
+        pm._node_fail_streaks.clear()
+        ping_map["NL-Good"] = {"youtube": 250, "youtube_music": None}
+        for _ in range(HEALTH_EVICT_FAIL_STREAK + 2):
+            rl = pm.probe_node_health("NL-Good")
+            assert rl["evicted"] is False
+        assert len(pm.nodes) == 1
