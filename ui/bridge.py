@@ -25,12 +25,16 @@ from typing import Optional, Dict, Any, List
 
 from core.config import (
     DEFAULT_CONFIG,
+    DEFAULT_PROXY_FILTERS,
+    PROXY_FILTER_LATENCY_CYCLE,
+    PROXY_FILTER_PRESETS,
     SUPPORTED_VIDEO_CONTAINERS,
     CONTAINER_AUDIO_CODECS,
     AUTO_CLOSE_QUICK_CYCLE,
     MP3_QUALITY_ORDER,
     normalize_auto_close_value,
     normalize_mp3_quality,
+    normalize_proxy_filters,
     load_app_config,
     save_app_config,
     get_video_audio_codec,
@@ -379,9 +383,13 @@ class WebBridge:
         elif not px.get("has_nodes", False):
             px_summary = "Нет рабочих нод (обновите подписку)"
         elif px.get("is_running"):
-            tag = px.get("node_tag") or ""
-            sp = f" │ Порт: :{px['shared_port']}" if px.get("shared_port_active") else ""
-            px_summary = f"Активен: {px.get('country', 'ON')}" + (f" ({tag})" if tag else "") + sp
+            prof_name = px.get("active_profile_name") or ""
+            profs = px.get("profiles") or []
+            prof_prefix = f"[{prof_name}] " if (len(profs) > 1 and prof_name) else ""
+            sp_lbl = f" {px['node_speed_label']}" if px.get("node_speed_label") else ""
+            sh_c = px.get("shared_country") or ""
+            sp = f" │ :{px['shared_port']} ({sh_c})" if px.get("shared_port_active") else ""
+            px_summary = f"{prof_prefix}{px.get('country', 'ON')}{sp_lbl}{sp}"
         else:
             px_summary = "Включен (остановлен)"
 
@@ -570,23 +578,39 @@ class WebBridge:
         self.notify_status_update()
         return self._enrich_proxy_state(st)
 
-    def rotate_node(self) -> Dict[str, Any]:
-        resp = self._daemon_client.call("PROXY_ROTATE", timeout_ms=4000)
+    def rotate_node(self, lane: str = "download") -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_ROTATE", lane=lane, timeout_ms=4000)
         st = resp.get("data") if (resp and resp.get("status") == "ok") else self._proxy_adapter.refresh_state()
         self.notify_status_update()
-        return {"success": bool(resp and resp.get("country")), "country": resp.get("country") if resp else None, "state": self._enrich_proxy_state(st)}
+        return {
+            "success": bool(resp and resp.get("country")),
+            "country": resp.get("country") if resp else None,
+            "lane": lane,
+            "state": self._enrich_proxy_state(st),
+        }
 
-    def cycle_region(self) -> Dict[str, Any]:
-        resp = self._daemon_client.call("PROXY_CYCLE_REGION", timeout_ms=4000)
+    def cycle_region(self, lane: str = "download") -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_CYCLE_REGION", lane=lane, timeout_ms=4000)
         st = resp.get("data") if (resp and resp.get("status") == "ok") else self._proxy_adapter.refresh_state()
         self.notify_status_update()
-        return {"success": bool(resp and resp.get("ok")), "country": resp.get("country") if resp else None, "state": self._enrich_proxy_state(st)}
+        return {
+            "success": bool(resp and resp.get("ok")),
+            "country": resp.get("country") if resp else None,
+            "lane": lane,
+            "state": self._enrich_proxy_state(st),
+        }
 
-    def set_proxy_source(self, source_type: str, subscription_url: Optional[str] = None) -> Dict[str, Any]:
+    def set_proxy_source(
+        self,
+        source_type: str,
+        subscription_url: Optional[str] = None,
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         resp = self._daemon_client.call(
             "PROXY_SET_SOURCE",
             source_type=source_type,
             subscription_url=subscription_url,
+            profile_id=profile_id,
             timeout_ms=2000,
         )
         st = resp.get("data") if (resp and resp.get("status") == "ok") else self._proxy_adapter.refresh_state()
@@ -633,12 +657,12 @@ class WebBridge:
         ok = set_clipboard_text_win32(addr)
         return {"success": ok, "address": addr}
 
-    def get_custom_proxies(self) -> Dict[str, Any]:
-        resp = self._daemon_client.call("PROXY_GET_CUSTOM", timeout_ms=2000)
+    def get_custom_proxies(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_GET_CUSTOM", profile_id=profile_id, timeout_ms=2000)
         return {"success": bool(resp and resp.get("status") == "ok"), "text": resp.get("text", "") if resp else ""}
 
-    def save_custom_proxies(self, text: str) -> Dict[str, Any]:
-        resp = self._daemon_client.call("PROXY_SET_CUSTOM", text=text, timeout_ms=3000)
+    def save_custom_proxies(self, text: str, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_SET_CUSTOM", text=text, profile_id=profile_id, timeout_ms=3000)
         if resp and resp.get("status") == "ok":
             return {"success": True, "compressed_bytes": resp.get("compressed_bytes", 0)}
         return {"success": False, "error": "Не удалось сохранить список прокси"}
@@ -653,20 +677,20 @@ class WebBridge:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
-    def measure_pings(self) -> Dict[str, Any]:
-        resp = self._daemon_client.call("PROXY_MEASURE_PINGS", timeout_ms=4500)
+    def measure_pings(self, lane: str = "download") -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_MEASURE_PINGS", lane=lane, timeout_ms=4500)
         if resp and resp.get("status") == "ok" and isinstance(resp.get("data"), dict):
             return resp["data"]
-        return {"node": None, "yt": None, "ytm": None}
+        return {"node": None, "yt": None, "ytm": None, "speed_kbps": None, "shared_ytm": None}
 
-    def start_proxy_sync(self) -> Dict[str, Any]:
-        resp = self._daemon_client.call("PROXY_SYNC_START", timeout_ms=3000)
+    def start_proxy_sync(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_SYNC_START", profile_id=profile_id, timeout_ms=4000)
         if not resp or not resp.get("started"):
             return {"success": False, "error": (resp or {}).get("error", "Не удалось запустить синхронизацию")}
 
         def _poll_sync():
             while not self._is_force_exit:
-                time.sleep(0.35)
+                time.sleep(0.30)
                 st_resp = self._daemon_client.call("PROXY_SYNC_STATUS", timeout_ms=2000)
                 if not st_resp or st_resp.get("status") != "ok":
                     break
@@ -683,13 +707,218 @@ class WebBridge:
                     break
 
         threading.Thread(target=_poll_sync, daemon=True, name="UISyncPoll").start()
-        return {"success": True}
+        return {"success": True, "profile_id": resp.get("profile_id") or profile_id or ""}
 
     def cancel_proxy_sync(self) -> Dict[str, Any]:
         resp = self._daemon_client.call("PROXY_SYNC_CANCEL", timeout_ms=3000)
         st = resp.get("data") if (resp and resp.get("status") == "ok") else self._proxy_adapter.refresh_state()
         self.notify_status_update()
         return {"success": True, "state": self._enrich_proxy_state(st)}
+
+    # --- 3b. Multi-Profile Management ---
+
+    def list_proxy_profiles(self) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_LIST_PROFILES", timeout_ms=2500)
+        if resp and resp.get("status") == "ok":
+            st = self._enrich_proxy_state(resp.get("data") or {})
+            return {"success": True, "profiles": resp.get("profiles") or st.get("profiles") or [], "state": st}
+        st = self.get_proxy_state()
+        return {"success": False, "profiles": st.get("profiles") or [], "state": st}
+
+    def create_proxy_profile(
+        self,
+        name: str,
+        source_type: str = "url",
+        subscription_url: Optional[str] = None,
+        custom_text: Optional[str] = None,
+        preset: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        resp = self._daemon_client.call(
+            "PROXY_CREATE_PROFILE",
+            name=name,
+            source_type=source_type,
+            subscription_url=subscription_url,
+            custom_text=custom_text,
+            preset=preset,
+            timeout_ms=3000,
+        )
+        if resp and resp.get("status") == "ok":
+            st = self._enrich_proxy_state(resp.get("data") or {})
+            return {
+                "success": bool(resp.get("ok")),
+                "error": resp.get("error") or "",
+                "profile_id": resp.get("profile_id") or "",
+                "state": st,
+            }
+        return {"success": False, "error": "Нет ответа от демона", "state": self.get_proxy_state()}
+
+    def update_proxy_profile(
+        self,
+        profile_id: str,
+        name: Optional[str] = None,
+        source_type: Optional[str] = None,
+        subscription_url: Optional[str] = None,
+        auto_refresh: Optional[bool] = None,
+        refresh_interval_min: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        resp = self._daemon_client.call(
+            "PROXY_UPDATE_PROFILE",
+            profile_id=profile_id,
+            name=name,
+            source_type=source_type,
+            subscription_url=subscription_url,
+            auto_refresh=auto_refresh,
+            refresh_interval_min=refresh_interval_min,
+            timeout_ms=3000,
+        )
+        if resp and resp.get("status") == "ok":
+            st = self._enrich_proxy_state(resp.get("data") or {})
+            return {"success": bool(resp.get("ok")), "error": resp.get("error") or "", "state": st}
+        return {"success": False, "error": "Нет ответа от демона", "state": self.get_proxy_state()}
+
+    def duplicate_proxy_profile(self, profile_id: str, new_name: Optional[str] = None) -> Dict[str, Any]:
+        resp = self._daemon_client.call(
+            "PROXY_DUPLICATE_PROFILE",
+            profile_id=profile_id,
+            new_name=new_name,
+            timeout_ms=3000,
+        )
+        if resp and resp.get("status") == "ok":
+            st = self._enrich_proxy_state(resp.get("data") or {})
+            return {
+                "success": bool(resp.get("ok")),
+                "error": resp.get("error") or "",
+                "profile_id": resp.get("profile_id") or "",
+                "state": st,
+            }
+        return {"success": False, "error": "Нет ответа от демона", "state": self.get_proxy_state()}
+
+    def delete_proxy_profile(self, profile_id: str) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_DELETE_PROFILE", profile_id=profile_id, timeout_ms=4000)
+        if resp and resp.get("status") == "ok":
+            st = self._enrich_proxy_state(resp.get("data") or {})
+            self.notify_status_update()
+            return {"success": bool(resp.get("ok")), "error": resp.get("error") or "", "state": st}
+        return {"success": False, "error": "Нет ответа от демона", "state": self.get_proxy_state()}
+
+    def set_active_proxy_profile(self, profile_id: str) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_SET_ACTIVE_PROFILE", profile_id=profile_id, timeout_ms=4500)
+        if resp and resp.get("status") == "ok":
+            st = self._enrich_proxy_state(resp.get("data") or {})
+            self.notify_status_update()
+            return {"success": bool(resp.get("ok")), "error": resp.get("error") or "", "state": st}
+        return {"success": False, "error": "Нет ответа от демона", "state": self.get_proxy_state()}
+
+    def set_shared_proxy_profile(self, profile_id: Optional[str]) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_SET_SHARED_PROFILE", profile_id=profile_id or "", timeout_ms=4500)
+        if resp and resp.get("status") == "ok":
+            st = self._enrich_proxy_state(resp.get("data") or {})
+            self.notify_status_update()
+            return {"success": bool(resp.get("ok")), "error": resp.get("error") or "", "state": st}
+        return {"success": False, "error": "Нет ответа от демона", "state": self.get_proxy_state()}
+
+    def get_proxy_filters(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_GET_FILTERS", profile_id=profile_id, timeout_ms=2000)
+        if resp and resp.get("status") == "ok" and isinstance(resp.get("filters"), dict):
+            filters = normalize_proxy_filters(resp["filters"])
+            self._config["proxy_filters"] = filters
+            return {
+                "success": True,
+                "filters": filters,
+                "presets": {k: dict(v) for k, v in PROXY_FILTER_PRESETS.items()},
+                "state": self._enrich_proxy_state(resp.get("data") or self._proxy_adapter.refresh_state()),
+            }
+        filters = normalize_proxy_filters(self._config.get("proxy_filters"))
+        return {
+            "success": False,
+            "filters": filters,
+            "presets": {k: dict(v) for k, v in PROXY_FILTER_PRESETS.items()},
+            "state": self.get_proxy_state(),
+        }
+
+    def set_proxy_filters(self, updates: Dict[str, Any], profile_id: Optional[str] = None) -> Dict[str, Any]:
+        if not isinstance(updates, dict):
+            return {"success": False, "error": "Некорректные параметры фильтров", **self.get_proxy_filters(profile_id)}
+        resp = self._daemon_client.call("PROXY_SET_FILTERS", filters=updates, profile_id=profile_id, timeout_ms=2500)
+        if resp and resp.get("status") == "ok":
+            ok = bool(resp.get("ok", True))
+            filters = normalize_proxy_filters(resp.get("filters"))
+            self._config["proxy_filters"] = filters
+            st = resp.get("data") or self._proxy_adapter.refresh_state()
+            return {
+                "success": ok,
+                "error": resp.get("error") or "",
+                "filters": filters,
+                "state": self._enrich_proxy_state(st),
+            }
+        # Strict offline fallback only when daemon pipe is completely unreachable
+        if resp is None:
+            cur = normalize_proxy_filters(self._config.get("proxy_filters"))
+            cand = dict(cur)
+            for k, v in updates.items():
+                if k in DEFAULT_PROXY_FILTERS:
+                    cand[k] = v
+            if not bool(cand.get("check_yt_ping", True)) and not bool(cand.get("check_ytm_ping", True)):
+                return {
+                    "success": False,
+                    "error": "Нужна хотя бы одна базовая проверка (YouTube или YouTube Music)",
+                    "filters": cur,
+                    "state": self.get_proxy_state(),
+                }
+            norm = normalize_proxy_filters(cand)
+            self._config["proxy_filters"] = norm
+            save_app_config({"proxy_filters": norm})
+            return {"success": True, "error": "", "filters": norm, "state": self.get_proxy_state()}
+        return {"success": False, "error": (resp or {}).get("error") or "Ошибка сохранения фильтров", **self.get_proxy_filters(profile_id)}
+
+    def apply_proxy_filter_preset(self, preset: str, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_APPLY_FILTER_PRESET", preset=preset, profile_id=profile_id, timeout_ms=2500)
+        if resp and resp.get("status") == "ok":
+            ok = bool(resp.get("ok", True))
+            filters = normalize_proxy_filters(resp.get("filters"))
+            self._config["proxy_filters"] = filters
+            st = resp.get("data") or self._proxy_adapter.refresh_state()
+            return {
+                "success": ok,
+                "error": resp.get("error") or "",
+                "filters": filters,
+                "state": self._enrich_proxy_state(st),
+            }
+        p_dict = PROXY_FILTER_PRESETS.get((preset or "").strip().lower())
+        if not p_dict:
+            return {"success": False, "error": f"Неизвестный пресет: {preset}", **self.get_proxy_filters(profile_id)}
+        return self.set_proxy_filters(p_dict, profile_id=profile_id)
+
+    def toggle_proxy_filter(self, key: str, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        if key not in DEFAULT_PROXY_FILTERS or key == "max_latency_ms":
+            return {"success": False, "error": f"Неизвестный фильтр: {key}", **self.get_proxy_filters(profile_id)}
+        cur = self.get_proxy_filters(profile_id).get("filters") or dict(DEFAULT_PROXY_FILTERS)
+        return self.set_proxy_filters({key: not bool(cur.get(key, False))}, profile_id=profile_id)
+
+    def cycle_proxy_max_latency(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        cur = self.get_proxy_filters(profile_id).get("filters") or dict(DEFAULT_PROXY_FILTERS)
+        cur_lat = int(cur.get("max_latency_ms", DEFAULT_PROXY_FILTERS["max_latency_ms"]))
+        idx = PROXY_FILTER_LATENCY_CYCLE.index(cur_lat) if cur_lat in PROXY_FILTER_LATENCY_CYCLE else 2
+        nxt = PROXY_FILTER_LATENCY_CYCLE[(idx + 1) % len(PROXY_FILTER_LATENCY_CYCLE)]
+        return self.set_proxy_filters({"max_latency_ms": nxt}, profile_id=profile_id)
+
+    def reset_proxy_filters(self, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_RESET_FILTERS", profile_id=profile_id, timeout_ms=2500)
+        if resp and resp.get("status") == "ok":
+            filters = normalize_proxy_filters(resp.get("filters"))
+            self._config["proxy_filters"] = filters
+            st = resp.get("data") or self._proxy_adapter.refresh_state()
+            return {"success": True, "filters": filters, "state": self._enrich_proxy_state(st)}
+        norm = dict(DEFAULT_PROXY_FILTERS)
+        self._config["proxy_filters"] = norm
+        save_app_config({"proxy_filters": norm})
+        return {"success": True, "filters": norm, "state": self.get_proxy_state()}
+
+    def test_current_node_filters(self, lane: str = "download") -> Dict[str, Any]:
+        resp = self._daemon_client.call("PROXY_TEST_FILTERS", lane=lane, timeout_ms=18000)
+        if resp and resp.get("status") == "ok" and isinstance(resp.get("data"), dict):
+            return resp["data"]
+        return {"success": False, "error": "Нет ответа от демона при проверке ноды", "results": {}}
 
     # --- 4. CookHook Settings (100% delegated to Daemon via Named Pipe) ---
 
@@ -1164,7 +1393,7 @@ class WebBridge:
             cancel_ev = threading.Event()
             self._active_scrape_cancel = cancel_ev
 
-        if self._proxy_adapter.is_syncing:
+        if self._proxy_adapter.is_syncing and not self._proxy_adapter.is_running:
             return {"success": False, "scrape_id": my_id, "error": "Выполняется обновление пула прокси. Дождитесь завершения."}
 
         scrape_res: Optional[ScrapeResult] = None

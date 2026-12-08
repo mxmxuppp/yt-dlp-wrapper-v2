@@ -21,6 +21,9 @@
     spinnerIdx: 0,
     lastFilepath: '',
     pingInterval: null,
+    pingInFlight: false,
+    proxyStateCache: null,
+    proxyFilterPresets: null,
     activePromptCallback: null,
     activeConfirmYes: null,
     activeConfirmNo: null,
@@ -64,6 +67,8 @@
     screenSettingsTemplate: document.getElementById('screen-settings-template'),
     screenSettingsProxy: document.getElementById('screen-settings-proxy'),
     screenSettingsCustomProxies: document.getElementById('screen-settings-custom-proxies'),
+    screenSettingsProxyFilters: document.getElementById('screen-settings-proxy-filters'),
+    screenSettingsProxyProfiles: document.getElementById('screen-settings-proxy-profiles'),
     screenSettingsCookhook: document.getElementById('screen-settings-cookhook'),
     screenSettingsShortcuts: document.getElementById('screen-settings-shortcuts'),
     screenSettingsBrowsers: document.getElementById('screen-settings-browsers'),
@@ -159,11 +164,13 @@
     btnTmplClear: document.getElementById('btn-tmpl-clear'),
 
     proxyStatusProcess: document.getElementById('proxy-status-process'),
+    btnPxOpenProfiles: document.getElementById('btn-px-open-profiles'),
     proxyStatusNode: document.getElementById('proxy-status-node'),
     proxyStatusPool: document.getElementById('proxy-status-pool'),
     proxyStatusSub: document.getElementById('proxy-status-sub'),
     proxyPingsDisplay: document.getElementById('proxy-pings-display'),
     proxyStatusShared: document.getElementById('proxy-status-shared'),
+    btnRotateShared: document.getElementById('btn-rotate-shared'),
     btnCopySharedHttp: document.getElementById('btn-copy-shared-http'),
     btnCopySharedSocks: document.getElementById('btn-copy-shared-socks'),
     proxySyncIndicator: document.getElementById('proxy-sync-indicator'),
@@ -173,7 +180,35 @@
     btnDirectYt: document.getElementById('btn-direct-yt'),
     btnDirectYtm: document.getElementById('btn-direct-ytm'),
     valPxLastSync: document.getElementById('val-px-last-sync'),
+    valPxFiltersSummary: document.getElementById('val-px-filters-summary'),
+    valPxProfilesSummary: document.getElementById('val-px-profiles-summary'),
     rowPxCancelSync: document.getElementById('row-px-cancel-sync'),
+
+    pxfActiveNode: document.getElementById('pxf-active-node'),
+    btnPxfPresetBase: document.getElementById('btn-pxf-preset-base'),
+    btnPxfPresetYtm403: document.getElementById('btn-pxf-preset-ytm403'),
+    btnPxfPresetStrict: document.getElementById('btn-pxf-preset-strict'),
+    btnPxfYtPing: document.getElementById('btn-pxf-yt-ping'),
+    btnPxfYtmPing: document.getElementById('btn-pxf-ytm-ping'),
+    btnPxfExcludeHost: document.getElementById('btn-pxf-exclude-host'),
+    valPxfMaxLatency: document.getElementById('val-pxf-max-latency'),
+    btnPxfMeasureSpeed: document.getElementById('btn-pxf-measure-speed'),
+    btnPxfYtmNext: document.getElementById('btn-pxf-ytm-next'),
+    btnPxfYtmSong: document.getElementById('btn-pxf-ytm-song'),
+    btnPxfYtmVideoplayback: document.getElementById('btn-pxf-ytm-videoplayback'),
+    btnPxfYtmRegion: document.getElementById('btn-pxf-ytm-region'),
+    btnPxfYtmBrowse: document.getElementById('btn-pxf-ytm-browse'),
+    btnPxfTest: document.getElementById('btn-pxf-test'),
+    btnPxfTestShared: document.getElementById('btn-pxf-test-shared'),
+    btnPxfSync: document.getElementById('btn-pxf-sync'),
+    btnPxfReset: document.getElementById('btn-pxf-reset'),
+
+    pxpActiveLabel: document.getElementById('pxp-active-label'),
+    pxpSharedLabel: document.getElementById('pxp-shared-label'),
+    proxyProfilesList: document.getElementById('proxy-profiles-list'),
+    btnPxpNewUrl: document.getElementById('btn-pxp-new-url'),
+    btnPxpNewCustom: document.getElementById('btn-pxp-new-custom'),
+    btnPxpSharedSame: document.getElementById('btn-pxp-shared-same'),
 
     customProxiesTextarea: document.getElementById('custom-proxies-textarea'),
     btnCustomPxSave: document.getElementById('btn-custom-px-save'),
@@ -264,6 +299,8 @@
     'screen-settings-template': 'screen-settings-download',
     'screen-settings-proxy': 'screen-settings-hub',
     'screen-settings-custom-proxies': 'screen-settings-proxy',
+    'screen-settings-proxy-filters': 'screen-settings-proxy',
+    'screen-settings-proxy-profiles': 'screen-settings-proxy',
     'screen-settings-cookhook': 'screen-settings-hub',
     'screen-settings-browsers': 'screen-settings-cookhook',
     'screen-settings-shortcuts': 'screen-settings-cookhook',
@@ -411,6 +448,10 @@
       startPingPolling();
     } else if (screenEl === el.screenSettingsCustomProxies) {
       loadCustomProxiesEditor();
+    } else if (screenEl === el.screenSettingsProxyFilters) {
+      loadProxyFiltersState();
+    } else if (screenEl === el.screenSettingsProxyProfiles) {
+      loadProxyProfilesState();
     } else if (screenEl === el.screenSettingsCookhook) {
       loadCookhookState();
     } else if (screenEl === el.screenSettingsShortcuts) {
@@ -685,7 +726,7 @@
 
   function renderHeaderStatus() {
     const px = appState.proxy || {};
-    if (px.is_syncing) {
+    if (px.is_syncing && px.sync_mode === 'manual' && !px.is_running) {
       el.badgeProxy.textContent = 'Proxy (SYNC...)';
       el.badgeProxy.className = 'badge yellow clickable';
     } else if (!px.enabled) {
@@ -695,7 +736,9 @@
       el.badgeProxy.textContent = 'Proxy (NO NODES)';
       el.badgeProxy.className = 'badge yellow clickable';
     } else if (px.is_running) {
-      el.badgeProxy.textContent = `Proxy (${px.country || 'ON'})`;
+      const shPart = px.shared_port_active ? ` :${px.shared_port || 10808}` : '';
+      const syncPart = (px.is_syncing && px.sync_mode === 'manual') ? ' SYNC' : '';
+      el.badgeProxy.textContent = `Proxy (${px.country || 'ON'}${shPart}${syncPart})`;
       el.badgeProxy.className = 'badge green clickable';
     } else {
       el.badgeProxy.textContent = 'Proxy (OFF)';
@@ -1712,12 +1755,15 @@
     });
   }
 
-  // Proxy Settings
+  // Proxy Settings (Dual-Lane + Multi-Profile)
   async function loadProxyState() {
     renderProxyUI(await window.pywebview.api.get_proxy_state());
   }
   function renderProxyUI(s) {
     if (!s) return;
+    appState.proxyStateCache = s;
+    if (s.filter_presets) appState.proxyFilterPresets = s.filter_presets;
+
     if (!s.enabled) {
       el.proxyStatusProcess.textContent = '[Отключен]';
       el.proxyStatusProcess.className = 'dim-text';
@@ -1732,8 +1778,25 @@
       el.proxyStatusProcess.className = 'dim-text';
     }
 
-    el.proxyStatusNode.textContent = s.has_nodes ? `${s.country} (${s.node_tag || '-'})` : 'NO NODES';
-    el.proxyStatusPool.textContent = String(s.working_nodes || 0);
+    const shortName = (raw, maxLen = 22) => {
+      const txt = String(raw || 'Основной');
+      return txt.length > maxLen ? `${txt.slice(0, maxLen - 1)}…` : txt;
+    };
+    if (el.btnPxOpenProfiles) {
+      el.btnPxOpenProfiles.textContent = `[${shortName(s.active_profile_name, 22)}]`;
+      el.btnPxOpenProfiles.title = `Профиль: ${s.active_profile_name || 'Основной'} — нажмите для управления [P]`;
+    }
+
+    if (s.has_nodes) {
+      const spSuffix = s.node_speed_label ? ` │ ${s.node_speed_label}` : '';
+      el.proxyStatusNode.textContent = `${s.country} (${s.node_tag || '-'})${spSuffix}`;
+    } else {
+      el.proxyStatusNode.textContent = 'NO NODES';
+    }
+
+    const totalW = Number(s.working_nodes || 0);
+    const healthyW = s.healthy_nodes != null ? Number(s.healthy_nodes) : totalW;
+    el.proxyStatusPool.textContent = totalW > 0 ? `${totalW} (здоровых: ${healthyW})` : '0';
     el.proxyStatusSub.textContent = s.sub_display || s.subscription_url || '';
     updateToggleBtn(el.btnPxToggle, s.enabled);
 
@@ -1744,8 +1807,19 @@
     el.btnDirectYtm.className = `bracket-btn ${d.youtube_music ? 'green' : 'dim-text'}`;
 
     el.valPxLastSync.textContent = s.last_synced_at || 'Не обновлялась';
-    el.proxySyncIndicator.classList.toggle('hidden', !s.is_syncing);
-    el.rowPxCancelSync.classList.toggle('hidden', !s.is_syncing);
+    const isManualSync = Boolean(s.is_syncing && s.sync_mode !== 'background');
+    const isBgSync = Boolean(s.is_syncing && s.sync_mode === 'background');
+    if (isBgSync) {
+      el.proxySyncIndicator.textContent = '[~] Тихое фоновое обновление профиля (порты активны)...';
+      el.proxySyncIndicator.className = 'sync-banner dim-text';
+      el.rowPxCancelSync.classList.add('hidden');
+    } else if (isManualSync) {
+      el.proxySyncIndicator.className = 'sync-banner yellow-text';
+      el.rowPxCancelSync.classList.remove('hidden');
+    } else {
+      el.proxySyncIndicator.classList.add('hidden');
+      el.rowPxCancelSync.classList.add('hidden');
+    }
 
     const spEnabled = !!s.shared_port_enabled;
     const spPort = s.shared_port || 10808;
@@ -1754,7 +1828,12 @@
     el.btnPxSharedPort.textContent = `[Порт: ${spPort}]`;
 
     if (spActive) {
-      el.proxyStatusShared.textContent = `127.0.0.1:${spPort} [Открыт]`;
+      const shC = s.shared_country || '?';
+      const ytmTag = s.shared_ytm_verified ? ' YTM OK' : '';
+      const profTag = (s.shared_profile_id && s.effective_shared_profile_name)
+        ? ` [${s.effective_shared_profile_name}]`
+        : '';
+      el.proxyStatusShared.textContent = `127.0.0.1:${spPort} │ ${shC}${ytmTag}${profTag}`;
       el.proxyStatusShared.className = 'green-text';
     } else if (spEnabled) {
       el.proxyStatusShared.textContent = `127.0.0.1:${spPort} [Ожидает прокси]`;
@@ -1763,30 +1842,86 @@
       el.proxyStatusShared.textContent = '[Выключен]';
       el.proxyStatusShared.className = 'dim-text';
     }
+    if (el.btnRotateShared) el.btnRotateShared.classList.toggle('hidden', !spActive);
     el.btnCopySharedHttp.classList.toggle('hidden', !spEnabled);
     el.btnCopySharedSocks.classList.toggle('hidden', !spEnabled);
+
+    if (el.valPxFiltersSummary) {
+      const f = s.filters || {};
+      const lat = Number(f.max_latency_ms || 1500);
+      const deepNames = [];
+      if (f.check_ytm_next) deepNames.push('next');
+      if (f.check_ytm_song) deepNames.push('song');
+      if (f.check_ytm_videoplayback) deepNames.push('playback');
+      if (f.check_ytm_region) deepNames.push('region');
+      if (f.check_ytm_browse) deepNames.push('browse');
+      if (deepNames.length > 0) {
+        el.valPxFiltersSummary.textContent = `${lat}ms │ + ${deepNames.join(', ')}`;
+        el.valPxFiltersSummary.className = 'cyan-text';
+      } else {
+        el.valPxFiltersSummary.textContent = `Базовые (${lat}ms)`;
+        el.valPxFiltersSummary.className = 'dim-text';
+      }
+    }
+
+    if (el.valPxProfilesSummary) {
+      const profs = Array.isArray(s.profiles) ? s.profiles : [];
+      const count = profs.length || 1;
+      const shNote = (s.shared_profile_id && s.effective_shared_profile_name)
+        ? ` │ 10808: ${shortName(s.effective_shared_profile_name, 16)}`
+        : '';
+      el.valPxProfilesSummary.textContent = `${shortName(s.active_profile_name, 22)} (${count})${shNote}`;
+      el.valPxProfilesSummary.title = s.active_profile_name || 'Основной';
+    }
   }
 
   function startPingPolling() {
     triggerPingCheck();
-    if (!appState.pingInterval) appState.pingInterval = setInterval(triggerPingCheck, 3500);
+    if (!appState.pingInterval) appState.pingInterval = setInterval(triggerPingCheck, 8000);
   }
   async function triggerPingCheck() {
+    if (appState.pingInFlight) return;
+    appState.pingInFlight = true;
     try {
       const p = await window.pywebview.api.measure_pings();
       const fmt = (v) => (v == null ? '<span class="dim-text">—</span>' : `<span class="${v < 300 ? 'green-text' : v < 600 ? 'yellow-text' : 'red-text'}">${v}ms</span>`);
-      el.proxyPingsDisplay.innerHTML = `Node: ${fmt(p.node)} │ YT: ${fmt(p.yt)} │ YTM: ${fmt(p.ytm)}`;
+      const parts = [`Node: ${fmt(p.node)}`, `YT: ${fmt(p.yt)}`, `YTM: ${fmt(p.ytm)}`];
+      if (appState.proxyStateCache && appState.proxyStateCache.shared_port_active && p.shared_ytm != null) {
+        parts.push(`10808: ${fmt(p.shared_ytm)}`);
+      }
+      el.proxyPingsDisplay.innerHTML = parts.join(' │ ');
     } catch (e) { /* ignore */ }
+    finally {
+      appState.pingInFlight = false;
+    }
   }
+
+  if (el.btnPxOpenProfiles) {
+    el.btnPxOpenProfiles.addEventListener('click', (e) => {
+      e.stopPropagation();
+      showScreen(el.screenSettingsProxyProfiles);
+    });
+  }
+  const rowPxProfiles = document.getElementById('row-px-profiles');
+  if (rowPxProfiles) rowPxProfiles.addEventListener('click', () => showScreen(el.screenSettingsProxyProfiles));
 
   document.getElementById('row-px-toggle').addEventListener('click', async () => renderProxyUI(await window.pywebview.api.toggle_proxy()));
   document.getElementById('row-px-rotate').addEventListener('click', async () => {
-    const r = await window.pywebview.api.rotate_node();
+    const r = await window.pywebview.api.rotate_node('download');
     if (r.state) renderProxyUI(r.state);
     triggerPingCheck();
   });
+  if (el.btnRotateShared) {
+    el.btnRotateShared.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const r = await window.pywebview.api.rotate_node('shared');
+      if (r && r.state) renderProxyUI(r.state);
+      if (r && r.country) showToast(`Порт 10808 переключен: ${r.country}`, 'ok');
+      triggerPingCheck();
+    });
+  }
   document.getElementById('row-px-region').addEventListener('click', async () => {
-    const r = await window.pywebview.api.cycle_region();
+    const r = await window.pywebview.api.cycle_region('download');
     if (r.state) renderProxyUI(r.state);
     triggerPingCheck();
   });
@@ -1807,23 +1942,28 @@
     e.stopPropagation();
     renderProxyUI(await window.pywebview.api.toggle_direct_service('youtube_music'));
   });
-  document.getElementById('row-px-sync').addEventListener('click', async () => {
-    el.proxySyncIndicator.textContent = '[~] Запуск проверки и сжатия пула прокси...';
-    el.proxySyncIndicator.classList.remove('hidden');
+
+  async function triggerManualProxySync(profileId = null) {
+    el.proxySyncIndicator.textContent = '[~] Запуск быстрого обновления пула прокси (без обрыва портов)...';
+    el.proxySyncIndicator.className = 'sync-banner yellow-text';
     el.rowPxCancelSync.classList.remove('hidden');
-    const r = await window.pywebview.api.start_proxy_sync();
-    if (!r.success) {
+    const r = await window.pywebview.api.start_proxy_sync(profileId);
+    if (!r || !r.success) {
       el.proxySyncIndicator.classList.add('hidden');
       el.rowPxCancelSync.classList.add('hidden');
-      showToast(r.error || 'Ошибка запуска синхронизации', 'err');
+      showToast((r && r.error) || 'Ошибка запуска синхронизации', 'err');
     }
-  });
+  }
+
+  document.getElementById('row-px-sync').addEventListener('click', () => triggerManualProxySync(null));
   document.getElementById('row-px-cancel-sync').addEventListener('click', async () => {
     const r = await window.pywebview.api.cancel_proxy_sync();
     if (r.state) renderProxyUI(r.state);
     showToast('Синхронизация отменена', 'info');
   });
   document.getElementById('row-px-custom').addEventListener('click', () => showScreen(el.screenSettingsCustomProxies));
+  const rowPxFilters = document.getElementById('row-px-filters');
+  if (rowPxFilters) rowPxFilters.addEventListener('click', () => showScreen(el.screenSettingsProxyFilters));
   document.getElementById('row-px-shared').addEventListener('click', async () => {
     const r = await window.pywebview.api.toggle_shared_proxy_port();
     if (r.state) renderProxyUI(r.state);
@@ -1868,23 +2008,574 @@
   });
 
   window.onProxySyncProgress = function (d) {
-    if (d.stage === 'egress') {
-      el.proxySyncIndicator.textContent = `[~] Проверка стран выхода: [${d.current}/${d.total}]`;
+    el.proxySyncIndicator.className = 'sync-banner yellow-text';
+    if (d.stage === 'fetching') {
+      el.proxySyncIndicator.textContent = '[~] Загрузка подписки...';
+    } else if (d.stage === 'tcp') {
+      el.proxySyncIndicator.textContent = `[~] TCP пре-фильтр: [${d.current}/${d.total}], живых: ${d.working}`;
+    } else if (d.stage === 'filters') {
+      el.proxySyncIndicator.textContent = `[~] GeoIP и фильтры YTM: [${d.current}/${d.total}]`;
+    } else if (d.stage === 'egress') {
+      el.proxySyncIndicator.textContent = `[~] Проверка стран выхода (GeoIP): [${d.current}/${d.total}]`;
+    } else if (d.stage === 'speed') {
+      el.proxySyncIndicator.textContent = `[~] Замер скорости CDN (МБ/с): [${d.current}/${d.total}]`;
     } else {
-      el.proxySyncIndicator.textContent = `[~] Проверка YT/YTM: [${d.current}/${d.total}], рабочих: ${d.working}`;
+      el.proxySyncIndicator.textContent = `[~] Пинг YT/YTM: [${d.current}/${d.total}], рабочих: ${d.working}`;
     }
   };
   window.onProxySyncComplete = function (res, state) {
     el.proxySyncIndicator.classList.add('hidden');
     el.rowPxCancelSync.classList.add('hidden');
-    if (state) renderProxyUI(state);
+    if (state) {
+      renderProxyUI(state);
+      if (getActiveScreen() === el.screenSettingsProxyProfiles) {
+        renderProxyProfilesUI(state);
+      }
+    }
     if (res && res.success) {
-      showToast(`Рабочих нод: ${res.working} (${res.compressed_bytes || 0} Б в реестре)`, 'ok', 4500);
+      const filtNote = res.filtered_out ? `, отсеяно: ${res.filtered_out}` : '';
+      const spdNote = res.best_speed_kbps
+        ? (res.best_speed_kbps >= 1024 ? `, топ: ${(res.best_speed_kbps / 1024).toFixed(1)} МБ/с` : `, топ: ${res.best_speed_kbps} КБ/с`)
+        : '';
+      const secNote = res.elapsed_ms ? ` за ${(res.elapsed_ms / 1000).toFixed(1)}с` : '';
+      showToast(`Рабочих нод: ${res.working}${filtNote}${spdNote}${secNote}`, 'ok', 4800);
     } else if (res && res.error) {
       showToast(res.error, 'err', 4500);
     }
     triggerPingCheck();
   };
+
+  // Proxy Node Selection Filters Screen
+  const PXF_FALLBACK_PRESETS = {
+    base: {
+      check_yt_ping: true,
+      check_ytm_ping: true,
+      exclude_host_country: true,
+      max_latency_ms: 1500,
+      measure_speed: true,
+      check_ytm_next: false,
+      check_ytm_song: false,
+      check_ytm_videoplayback: false,
+      check_ytm_region: false,
+      check_ytm_browse: false,
+    },
+    ytm403: {
+      check_yt_ping: true,
+      check_ytm_ping: true,
+      exclude_host_country: true,
+      max_latency_ms: 1500,
+      measure_speed: true,
+      check_ytm_next: true,
+      check_ytm_song: false,
+      check_ytm_videoplayback: true,
+      check_ytm_region: true,
+      check_ytm_browse: true,
+    },
+    strict: {
+      check_yt_ping: true,
+      check_ytm_ping: true,
+      exclude_host_country: true,
+      max_latency_ms: 1500,
+      measure_speed: true,
+      check_ytm_next: true,
+      check_ytm_song: true,
+      check_ytm_videoplayback: true,
+      check_ytm_region: true,
+      check_ytm_browse: true,
+    },
+  };
+
+  const PXF_PROBE_KEYS = [
+    'check_yt_ping',
+    'check_ytm_ping',
+    'exclude_host_country',
+    'measure_speed',
+    'check_ytm_next',
+    'check_ytm_song',
+    'check_ytm_videoplayback',
+    'check_ytm_region',
+    'check_ytm_browse',
+  ];
+
+  let pxfIsTesting = false;
+
+  function clearProxyFilterBadges() {
+    for (const key of PXF_PROBE_KEYS) {
+      const b = document.getElementById(`pxf-res-${key}`);
+      if (b) {
+        b.textContent = '';
+        b.className = 'filter-probe-badge hidden';
+      }
+    }
+  }
+
+  function renderProxyFiltersUI(filters, pxState) {
+    const f = filters || {};
+    updateToggleBtn(el.btnPxfYtPing, !!f.check_yt_ping);
+    updateToggleBtn(el.btnPxfYtmPing, !!f.check_ytm_ping);
+    updateToggleBtn(el.btnPxfExcludeHost, !!f.exclude_host_country);
+    if (el.btnPxfMeasureSpeed) updateToggleBtn(el.btnPxfMeasureSpeed, f.measure_speed !== false);
+    if (el.valPxfMaxLatency) {
+      el.valPxfMaxLatency.textContent = `${Number(f.max_latency_ms || 1500)} ms`;
+    }
+    updateToggleBtn(el.btnPxfYtmNext, !!f.check_ytm_next);
+    updateToggleBtn(el.btnPxfYtmSong, !!f.check_ytm_song);
+    updateToggleBtn(el.btnPxfYtmVideoplayback, !!f.check_ytm_videoplayback);
+    updateToggleBtn(el.btnPxfYtmRegion, !!f.check_ytm_region);
+    updateToggleBtn(el.btnPxfYtmBrowse, !!f.check_ytm_browse);
+
+    if (pxState && el.pxfActiveNode) {
+      const profName = pxState.active_profile_name || 'Основной';
+      if (pxState.is_running && pxState.has_nodes) {
+        el.pxfActiveNode.textContent = `[${profName}] ${pxState.country || '?'} (${pxState.node_tag || '-'})`;
+        el.pxfActiveNode.className = 'green-text';
+      } else {
+        el.pxfActiveNode.textContent = `[${profName}] ${pxState.has_nodes ? 'Остановлен' : 'Нет рабочих нод'}`;
+        el.pxfActiveNode.className = 'dim-text';
+      }
+      if (el.btnPxfTestShared) {
+        el.btnPxfTestShared.classList.toggle('hidden', !pxState.shared_port_active);
+      }
+    }
+
+    const presets = appState.proxyFilterPresets || PXF_FALLBACK_PRESETS;
+    const matchPreset = (preset) => preset && Object.keys(preset).every((k) => {
+      if (k === 'max_latency_ms' || k === 'measure_speed') return true;
+      return Boolean(f[k]) === Boolean(preset[k]);
+    });
+    if (el.btnPxfPresetBase) el.btnPxfPresetBase.classList.toggle('active', matchPreset(presets.base));
+    if (el.btnPxfPresetYtm403) el.btnPxfPresetYtm403.classList.toggle('active', matchPreset(presets.ytm403));
+    if (el.btnPxfPresetStrict) el.btnPxfPresetStrict.classList.toggle('active', matchPreset(presets.strict));
+  }
+
+  async function loadProxyFiltersState() {
+    clearProxyFilterBadges();
+    try {
+      const r = await window.pywebview.api.get_proxy_filters();
+      if (r) {
+        if (r.presets) appState.proxyFilterPresets = r.presets;
+        renderProxyFiltersUI(r.filters, r.state);
+        if (r.state) renderProxyUI(r.state);
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  async function toggleProxyFilterKey(key) {
+    const r = await window.pywebview.api.toggle_proxy_filter(key);
+    if (r) {
+      renderProxyFiltersUI(r.filters, r.state);
+      if (r.state) renderProxyUI(r.state);
+      if (!r.success && r.error) showToast(r.error, 'err');
+    }
+  }
+
+  async function applyProxyFilterPreset(presetKey, label) {
+    const r = await window.pywebview.api.apply_proxy_filter_preset(presetKey);
+    if (r) {
+      renderProxyFiltersUI(r.filters, r.state);
+      if (r.state) renderProxyUI(r.state);
+      showToast(`Пресет фильтров: ${label}`, r.success ? 'ok' : 'err');
+    }
+  }
+
+  async function runCurrentNodeFilterTest(lane = 'download') {
+    if (pxfIsTesting) return;
+    pxfIsTesting = true;
+    for (const key of PXF_PROBE_KEYS) {
+      const b = document.getElementById(`pxf-res-${key}`);
+      if (b) {
+        b.textContent = '...';
+        b.className = 'filter-probe-badge pending';
+      }
+    }
+    try {
+      const r = await window.pywebview.api.test_current_node_filters(lane);
+      if (!r || !r.success) {
+        clearProxyFilterBadges();
+        showToast((r && r.error) || 'Не удалось проверить текущую ноду', 'err');
+        return;
+      }
+      const resMap = r.results || {};
+      let okCount = 0;
+      let totalCount = 0;
+      for (const key of PXF_PROBE_KEYS) {
+        const item = resMap[key];
+        const b = document.getElementById(`pxf-res-${key}`);
+        if (!b || !item) continue;
+        totalCount += 1;
+        if (item.ok) {
+          okCount += 1;
+          const label = ((key === 'exclude_host_country' || key === 'measure_speed') && item.reason)
+            ? `${item.reason}`
+            : `OK ${item.ms || 0}ms`;
+          b.textContent = label;
+          b.className = 'filter-probe-badge ok';
+        } else {
+          b.textContent = item.reason || (item.status ? `HTTP ${item.status}` : 'FAIL');
+          b.className = 'filter-probe-badge fail';
+        }
+      }
+      const laneTag = lane === 'shared' ? ' [10808]' : ' [12211]';
+      showToast(`Проверка${laneTag} ${r.country || ''} (${r.node_tag || ''}): ${okCount}/${totalCount} пройдено`, okCount === totalCount ? 'ok' : 'info', 4200);
+    } catch (_) {
+      clearProxyFilterBadges();
+      showToast('Ошибка проверки текущей ноды', 'err');
+    } finally {
+      pxfIsTesting = false;
+    }
+  }
+
+  const pxfRowBindings = [
+    ['row-pxf-yt-ping', 'check_yt_ping'],
+    ['row-pxf-ytm-ping', 'check_ytm_ping'],
+    ['row-pxf-exclude-host', 'exclude_host_country'],
+    ['row-pxf-measure-speed', 'measure_speed'],
+    ['row-pxf-ytm-next', 'check_ytm_next'],
+    ['row-pxf-ytm-song', 'check_ytm_song'],
+    ['row-pxf-ytm-videoplayback', 'check_ytm_videoplayback'],
+    ['row-pxf-ytm-region', 'check_ytm_region'],
+    ['row-pxf-ytm-browse', 'check_ytm_browse'],
+  ];
+  for (const [rowId, key] of pxfRowBindings) {
+    const rowEl = document.getElementById(rowId);
+    if (rowEl) rowEl.addEventListener('click', () => toggleProxyFilterKey(key));
+  }
+  const rowPxfMaxLat = document.getElementById('row-pxf-max-latency');
+  if (rowPxfMaxLat) {
+    rowPxfMaxLat.addEventListener('click', async () => {
+      const r = await window.pywebview.api.cycle_proxy_max_latency();
+      if (r) {
+        renderProxyFiltersUI(r.filters, r.state);
+        if (r.state) renderProxyUI(r.state);
+      }
+    });
+  }
+  if (el.btnPxfPresetBase) el.btnPxfPresetBase.addEventListener('click', () => applyProxyFilterPreset('base', 'Базовый'));
+  if (el.btnPxfPresetYtm403) el.btnPxfPresetYtm403.addEventListener('click', () => applyProxyFilterPreset('ytm403', 'YTM + 403'));
+  if (el.btnPxfPresetStrict) el.btnPxfPresetStrict.addEventListener('click', () => applyProxyFilterPreset('strict', 'Строгий'));
+  if (el.btnPxfTest) el.btnPxfTest.addEventListener('click', () => runCurrentNodeFilterTest('download'));
+  if (el.btnPxfTestShared) el.btnPxfTestShared.addEventListener('click', () => runCurrentNodeFilterTest('shared'));
+  if (el.btnPxfSync) {
+    el.btnPxfSync.addEventListener('click', () => {
+      showScreen(el.screenSettingsProxy);
+      setTimeout(() => triggerManualProxySync(null), 60);
+    });
+  }
+  if (el.btnPxfReset) {
+    el.btnPxfReset.addEventListener('click', async () => {
+      const r = await window.pywebview.api.reset_proxy_filters();
+      if (r) {
+        clearProxyFilterBadges();
+        renderProxyFiltersUI(r.filters, r.state);
+        if (r.state) renderProxyUI(r.state);
+        showToast('Фильтры сброшены по умолчанию', 'info');
+      }
+    });
+  }
+
+  // Proxy Profiles Manager Screen (Multi-Profile + Dual-Lane Role Binding)
+  const PROFILE_BG_CYCLE = [30, 45, 60, 120, 0];
+
+  async function loadProxyProfilesState() {
+    try {
+      const r = await window.pywebview.api.list_proxy_profiles();
+      if (r && r.state) {
+        renderProxyUI(r.state);
+        renderProxyProfilesUI(r.state);
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function formatProfileSpeed(kbps) {
+    if (!kbps || kbps <= 0) return '';
+    return kbps >= 1024 ? `${(kbps / 1024).toFixed(1)} МБ/с` : `${kbps} КБ/с`;
+  }
+
+  function renderProxyProfilesUI(state) {
+    if (!state || !el.proxyProfilesList) return;
+    const profiles = Array.isArray(state.profiles) ? state.profiles : [];
+    if (el.pxpActiveLabel) {
+      el.pxpActiveLabel.textContent = `${state.active_profile_name || 'Основной'} (${state.country || 'OFF'})`;
+    }
+    const dedicatedShared = Boolean(state.shared_profile_id);
+    if (el.pxpSharedLabel) {
+      el.pxpSharedLabel.textContent = dedicatedShared
+        ? `${state.effective_shared_profile_name || '?'} (выделенный, ${state.shared_country || 'OFF'})`
+        : `${state.active_profile_name || 'Основной'} (как активный, отд. нода: ${state.shared_country || 'OFF'})`;
+    }
+    if (el.btnPxpSharedSame) {
+      el.btnPxpSharedSame.classList.toggle('hidden', !dedicatedShared);
+    }
+
+    el.proxyProfilesList.innerHTML = '';
+    if (profiles.length === 0) {
+      el.proxyProfilesList.innerHTML = '<div class="dim-text" style="padding:10px;">Профили не найдены.</div>';
+      scheduleWindowHeightSync(false);
+      return;
+    }
+
+    profiles.forEach((p, idx) => {
+      const item = document.createElement('div');
+      item.className = 'profile-item' + (p.is_active ? ' active-dl' : '');
+
+      const top = document.createElement('div');
+      top.className = 'profile-item-top';
+
+      const nameWrap = document.createElement('div');
+      nameWrap.className = 'profile-item-name-wrap';
+
+      const numEl = document.createElement('span');
+      numEl.className = 'cyan-text';
+      numEl.textContent = `[${idx + 1}]`;
+      nameWrap.appendChild(numEl);
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'profile-item-name';
+      nameEl.textContent = p.name || p.id;
+      nameWrap.appendChild(nameEl);
+
+      if (p.is_active) {
+        const bDl = document.createElement('span');
+        bDl.className = 'profile-badge dl';
+        bDl.textContent = '12211';
+        nameWrap.appendChild(bDl);
+      }
+      if (p.is_shared) {
+        const bSh = document.createElement('span');
+        bSh.className = 'profile-badge sh';
+        bSh.textContent = dedicatedShared ? '10808' : '10808*';
+        nameWrap.appendChild(bSh);
+      }
+      const bBg = document.createElement('span');
+      bBg.className = 'profile-badge bg';
+      bBg.textContent = p.auto_refresh ? `Фон:${p.refresh_interval_min || 45}м` : 'Фон:ВЫКЛ';
+      nameWrap.appendChild(bBg);
+
+      if (p.is_syncing) {
+        const bSync = document.createElement('span');
+        bSync.className = 'profile-badge sync';
+        bSync.textContent = 'SYNC';
+        nameWrap.appendChild(bSync);
+      }
+
+      const statsEl = document.createElement('span');
+      statsEl.className = 'profile-item-stats';
+      const stParts = [`${p.working_nodes || 0} нод`];
+      const spStr = formatProfileSpeed(p.best_speed_kbps);
+      if (spStr) stParts.push(spStr);
+      if (p.last_synced_at && p.last_synced_at !== 'Не обновлялась') stParts.push(p.last_synced_at);
+      statsEl.textContent = stParts.join(' │ ');
+
+      top.appendChild(nameWrap);
+      top.appendChild(statsEl);
+
+      const bottom = document.createElement('div');
+      bottom.className = 'profile-item-bottom';
+
+      const meta = document.createElement('span');
+      meta.className = 'profile-item-meta';
+      meta.textContent = p.source_type === 'custom'
+        ? 'Свой список (в реестре)'
+        : (p.subscription_url || 'URL подписки');
+      meta.title = p.subscription_url || '';
+
+      const actions = document.createElement('div');
+      actions.className = 'profile-item-actions';
+
+      if (!p.is_active) {
+        const btnAct = document.createElement('button');
+        btnAct.type = 'button';
+        btnAct.className = 'bracket-btn cyan';
+        btnAct.textContent = '[12211]';
+        btnAct.title = 'Выбрать активным профилем для загрузок (12211)';
+        btnAct.addEventListener('click', async () => {
+          const r = await window.pywebview.api.set_active_proxy_profile(p.id);
+          if (r && r.state) {
+            renderProxyUI(r.state);
+            renderProxyProfilesUI(r.state);
+          }
+          showToast(r && r.success ? `Активный профиль: ${p.name}` : ((r && r.error) || 'Ошибка'), r && r.success ? 'ok' : 'err');
+        });
+        actions.appendChild(btnAct);
+      }
+
+      const isPinnedDedicated = dedicatedShared && state.shared_profile_id === p.id;
+      const btnSh = document.createElement('button');
+      btnSh.type = 'button';
+      btnSh.className = isPinnedDedicated ? 'bracket-btn yellow' : 'bracket-btn green';
+      btnSh.textContent = isPinnedDedicated ? '[Откр.10808]' : '[10808]';
+      btnSh.title = isPinnedDedicated
+        ? 'Открепить от порта 10808 (следовать за активным профилем)'
+        : 'Закрепить этот профиль за портом 10808 (YouTube Music)';
+      btnSh.addEventListener('click', async () => {
+        const target = isPinnedDedicated ? '' : p.id;
+        const r = await window.pywebview.api.set_shared_proxy_profile(target);
+        if (r && r.state) {
+          renderProxyUI(r.state);
+          renderProxyProfilesUI(r.state);
+        }
+        showToast(
+          r && r.success
+            ? (target ? `Порт 10808 закреплен за «${p.name}»` : 'Порт 10808 следует за активным профилем')
+            : ((r && r.error) || 'Ошибка'),
+          r && r.success ? 'ok' : 'err'
+        );
+      });
+      actions.appendChild(btnSh);
+
+      const btnSync = document.createElement('button');
+      btnSync.type = 'button';
+      btnSync.className = 'bracket-btn';
+      btnSync.textContent = '[Обн.]';
+      btnSync.title = 'Быстро обновить пул этого профиля';
+      btnSync.addEventListener('click', () => {
+        showScreen(el.screenSettingsProxy);
+        setTimeout(() => triggerManualProxySync(p.id), 60);
+      });
+      actions.appendChild(btnSync);
+
+      const btnBg = document.createElement('button');
+      btnBg.type = 'button';
+      btnBg.className = 'bracket-btn dim-text';
+      btnBg.textContent = '[Фон]';
+      btnBg.title = 'Переключить интервал тихого фонового обновления (30/45/60/120м/ВЫКЛ)';
+      btnBg.addEventListener('click', async () => {
+        const curVal = p.auto_refresh ? Number(p.refresh_interval_min || 45) : 0;
+        const i = PROFILE_BG_CYCLE.indexOf(curVal);
+        const nxt = PROFILE_BG_CYCLE[(i + 1) % PROFILE_BG_CYCLE.length];
+        const r = await window.pywebview.api.update_proxy_profile(
+          p.id,
+          null,
+          null,
+          null,
+          nxt > 0,
+          nxt > 0 ? nxt : (p.refresh_interval_min || 45)
+        );
+        if (r && r.state) {
+          renderProxyUI(r.state);
+          renderProxyProfilesUI(r.state);
+        }
+        showToast(nxt > 0 ? `Фоновое обновление «${p.name}»: каждые ${nxt} мин` : `Фоновое обновление «${p.name}»: ВЫКЛ`, 'info');
+      });
+      actions.appendChild(btnBg);
+
+      const btnRen = document.createElement('button');
+      btnRen.type = 'button';
+      btnRen.className = 'bracket-btn dim-text';
+      btnRen.textContent = '[Имя]';
+      btnRen.title = 'Переименовать профиль';
+      btnRen.addEventListener('click', () => {
+        showTuiPrompt('ПЕРЕИМЕНОВАТЬ ПРОФИЛЬ', 'Введите новое название профиля:', p.name || '', false, async (v) => {
+          if (!v) return;
+          const r = await window.pywebview.api.update_proxy_profile(p.id, v, null, null, null, null);
+          if (r && r.state) {
+            renderProxyUI(r.state);
+            renderProxyProfilesUI(r.state);
+          }
+          showToast(r && r.success ? `Переименовано: ${v}` : ((r && r.error) || 'Ошибка'), r && r.success ? 'ok' : 'err');
+        });
+      });
+      actions.appendChild(btnRen);
+
+      const btnDup = document.createElement('button');
+      btnDup.type = 'button';
+      btnDup.className = 'bracket-btn dim-text';
+      btnDup.textContent = '[Копия]';
+      btnDup.title = 'Дублировать профиль (с нодами и фильтрами)';
+      btnDup.addEventListener('click', async () => {
+        const r = await window.pywebview.api.duplicate_proxy_profile(p.id, null);
+        if (r && r.state) {
+          renderProxyUI(r.state);
+          renderProxyProfilesUI(r.state);
+        }
+        showToast(r && r.success ? `Создана копия «${p.name}»` : ((r && r.error) || 'Ошибка'), r && r.success ? 'ok' : 'err');
+      });
+      actions.appendChild(btnDup);
+
+      if (profiles.length > 1) {
+        const btnDel = document.createElement('button');
+        btnDel.type = 'button';
+        btnDel.className = 'bracket-btn red';
+        btnDel.textContent = '[×]';
+        btnDel.title = 'Удалить профиль';
+        btnDel.addEventListener('click', () => {
+          showConfirmModal(
+            `Удалить профиль «${p.name}» и его сохранённые ноды?`,
+            async () => {
+              const r = await window.pywebview.api.delete_proxy_profile(p.id);
+              if (r && r.state) {
+                renderProxyUI(r.state);
+                renderProxyProfilesUI(r.state);
+              }
+              showToast(r && r.success ? `Профиль «${p.name}» удалён` : ((r && r.error) || 'Ошибка удаления'), r && r.success ? 'info' : 'err');
+            },
+            null,
+            {
+              title: 'УДАЛЕНИЕ ПРОФИЛЯ ПРОКСИ',
+              yesLabel: '[ Удалить ]',
+              noLabel: '[ Отмена (Esc) ]',
+            }
+          );
+        });
+        actions.appendChild(btnDel);
+      }
+
+      bottom.appendChild(meta);
+      bottom.appendChild(actions);
+      item.appendChild(top);
+      item.appendChild(bottom);
+      el.proxyProfilesList.appendChild(item);
+    });
+
+    scheduleWindowHeightSync(false);
+  }
+
+  if (el.btnPxpNewUrl) {
+    el.btnPxpNewUrl.addEventListener('click', () => {
+      showTuiPrompt('НОВЫЙ ПРОФИЛЬ ПРОКСИ (URL)', 'Введите название профиля (например: YTM Clean или Скорость):', '', false, (name) => {
+        if (!name) return;
+        const defaultUrl = (appState.proxyStateCache && appState.proxyStateCache.subscription_url) || '';
+        setTimeout(() => {
+          showTuiPrompt(`URL ПОДПИСКИ ДЛЯ «${name}»`, 'Введите ссылку на подписку (Clash YAML / Base64):', defaultUrl, false, async (url) => {
+            if (!url) return;
+            const r = await window.pywebview.api.create_proxy_profile(name, 'url', url, null, 'ytm403');
+            if (r && r.state) {
+              renderProxyUI(r.state);
+              renderProxyProfilesUI(r.state);
+            }
+            showToast(r && r.success ? `Профиль «${name}» создан` : ((r && r.error) || 'Ошибка создания'), r && r.success ? 'ok' : 'err');
+          });
+        }, 50);
+      });
+    });
+  }
+
+  if (el.btnPxpNewCustom) {
+    el.btnPxpNewCustom.addEventListener('click', () => {
+      showTuiPrompt('НОВЫЙ ПРОФИЛЬ (СВОЙ СПИСОК)', 'Введите название профиля:', '', false, async (name) => {
+        if (!name) return;
+        const r = await window.pywebview.api.create_proxy_profile(name, 'custom', null, '', 'base');
+        if (r && r.success && r.profile_id) {
+          await window.pywebview.api.set_active_proxy_profile(r.profile_id);
+          showToast(`Профиль «${name}» создан и выбран — вставьте ноды`, 'ok');
+          showScreen(el.screenSettingsCustomProxies);
+        } else {
+          showToast((r && r.error) || 'Ошибка создания профиля', 'err');
+        }
+      });
+    });
+  }
+
+  if (el.btnPxpSharedSame) {
+    el.btnPxpSharedSame.addEventListener('click', async () => {
+      const r = await window.pywebview.api.set_shared_proxy_profile('');
+      if (r && r.state) {
+        renderProxyUI(r.state);
+        renderProxyProfilesUI(r.state);
+      }
+      showToast('Порт 10808 теперь следует за активным профилем', 'info');
+    });
+  }
 
   // Custom Proxies Editor
   async function loadCustomProxiesEditor() {
@@ -2912,7 +3603,27 @@
       else if (k === '6') document.getElementById('row-px-sync').click();
       else if (k === '7') showScreen(el.screenSettingsCustomProxies);
       else if (k === '8') document.getElementById('row-px-shared').click();
+      else if (k === '9') showScreen(el.screenSettingsProxyFilters);
+      else if (k.toLowerCase() === 'p') showScreen(el.screenSettingsProxyProfiles);
       else if (k.toLowerCase() === 'c' && !el.rowPxCancelSync.classList.contains('hidden')) document.getElementById('row-px-cancel-sync').click();
+    } else if (active === el.screenSettingsProxyFilters) {
+      if (k === '1') document.getElementById('row-pxf-yt-ping').click();
+      else if (k === '2') document.getElementById('row-pxf-ytm-ping').click();
+      else if (k === '3') document.getElementById('row-pxf-exclude-host').click();
+      else if (k === '4') document.getElementById('row-pxf-max-latency').click();
+      else if (k === '5') document.getElementById('row-pxf-ytm-next').click();
+      else if (k === '6') document.getElementById('row-pxf-ytm-song').click();
+      else if (k === '7') document.getElementById('row-pxf-ytm-videoplayback').click();
+      else if (k === '8') document.getElementById('row-pxf-ytm-region').click();
+      else if (k === '9') document.getElementById('row-pxf-ytm-browse').click();
+      else if (k.toLowerCase() === 'a') {
+        const rSpeed = document.getElementById('row-pxf-measure-speed');
+        if (rSpeed) rSpeed.click();
+      }
+      else if (k.toLowerCase() === 't' && el.btnPxfTest) el.btnPxfTest.click();
+      else if (k.toLowerCase() === 'y' && el.btnPxfTestShared && !el.btnPxfTestShared.classList.contains('hidden')) el.btnPxfTestShared.click();
+      else if (k.toLowerCase() === 's' && el.btnPxfSync) el.btnPxfSync.click();
+      else if (k.toLowerCase() === 'r' && el.btnPxfReset) el.btnPxfReset.click();
     } else if (active === el.screenSettingsCookhook) {
       if (k === '1') document.getElementById('row-ck-extract').click();
       else if (k === '2') showScreen(el.screenSettingsBrowsers);

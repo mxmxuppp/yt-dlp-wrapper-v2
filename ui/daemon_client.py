@@ -93,20 +93,34 @@ class RemoteProxyAdapter:
     def __init__(self, client: DaemonClient):
         self.client = client
         self._last_state: Dict[str, Any] = {}
+        self._last_refresh_mono: float = 0.0
+
+    def _update_cached_state(self, data: Any) -> None:
+        if isinstance(data, dict):
+            self._last_state = data
+            self._last_refresh_mono = time.monotonic()
 
     def refresh_state(self) -> Dict[str, Any]:
         resp = self.client.call("PROXY_GET_STATE", timeout_ms=1500)
         if resp and resp.get("status") == "ok" and isinstance(resp.get("data"), dict):
-            self._last_state = resp["data"]
+            self._update_cached_state(resp["data"])
+        else:
+            self._last_refresh_mono = time.monotonic()
         return dict(self._last_state)
+
+    def _ensure_state_fresh(self, max_age: float = 3.0) -> Dict[str, Any]:
+        now = time.monotonic()
+        if not self._last_state or (now - self._last_refresh_mono) >= max_age:
+            return self.refresh_state()
+        return self._last_state
 
     @property
     def enabled(self) -> bool:
-        return bool(self._last_state.get("enabled", True))
+        return bool(self._ensure_state_fresh().get("enabled", True))
 
     @property
     def is_running(self) -> bool:
-        return bool(self._last_state.get("is_running", False))
+        return bool(self._ensure_state_fresh().get("is_running", False))
 
     @property
     def is_syncing(self) -> bool:
@@ -114,22 +128,33 @@ class RemoteProxyAdapter:
         return bool(st.get("is_syncing", False))
 
     @property
+    def sync_mode(self) -> str:
+        return str(self._ensure_state_fresh(max_age=1.0).get("sync_mode", "idle"))
+
+    @property
     def current_country(self) -> Optional[str]:
-        return self._last_state.get("country")
+        return self._ensure_state_fresh().get("country")
 
     @property
     def current_node_tag(self) -> Optional[str]:
-        return self._last_state.get("node_tag") or None
+        return self._ensure_state_fresh().get("node_tag") or None
+
+    @property
+    def shared_country(self) -> Optional[str]:
+        return self._ensure_state_fresh().get("shared_country")
+
+    @property
+    def shared_node_tag(self) -> Optional[str]:
+        return self._ensure_state_fresh().get("shared_node_tag") or None
 
     @property
     def http_proxy_url(self) -> Optional[str]:
-        return self._last_state.get("http_proxy_url")
+        return self._ensure_state_fresh().get("http_proxy_url")
 
     def ensure_running(self) -> bool:
         resp = self.client.call("PROXY_ENSURE", timeout_ms=3500)
         if resp and resp.get("status") == "ok":
-            if isinstance(resp.get("data"), dict):
-                self._last_state = resp["data"]
+            self._update_cached_state(resp.get("data"))
             return bool(resp.get("ok"))
         return False
 
@@ -145,37 +170,77 @@ class RemoteProxyAdapter:
             return True
         return is_direct_allowed_for_service(service)
 
-    def switch_to_node(self, tag: str) -> bool:
-        resp = self.client.call("PROXY_SWITCH_NODE", tag=tag, timeout_ms=3000)
+    def switch_to_node(self, tag: str, lane: str = "download") -> bool:
+        resp = self.client.call("PROXY_SWITCH_NODE", tag=tag, lane=lane, timeout_ms=3000)
         if resp and resp.get("status") == "ok":
-            if isinstance(resp.get("data"), dict):
-                self._last_state = resp["data"]
+            self._update_cached_state(resp.get("data"))
             return bool(resp.get("ok"))
         return False
 
-    def rotate_next(self) -> Optional[str]:
-        resp = self.client.call("PROXY_ROTATE", timeout_ms=3000)
+    def rotate_next(self, exclude_tags: Optional[Set[str]] = None, lane: str = "download") -> Optional[str]:
+        resp = self.client.call(
+            "PROXY_ROTATE",
+            lane=lane,
+            exclude_tags=list(exclude_tags or []),
+            timeout_ms=3000,
+        )
         if resp and resp.get("status") == "ok":
-            if isinstance(resp.get("data"), dict):
-                self._last_state = resp["data"]
+            self._update_cached_state(resp.get("data"))
             return resp.get("country")
         return None
 
-    def rotate_safe_region(self, exclude_countries: Optional[List[str]] = None) -> Optional[str]:
-        resp = self.client.call("PROXY_ROTATE_SAFE", exclude_countries=exclude_countries, timeout_ms=3000)
+    def rotate_safe_region(
+        self,
+        exclude_countries: Optional[List[str]] = None,
+        exclude_tags: Optional[Set[str]] = None,
+        lane: str = "download",
+    ) -> Optional[str]:
+        resp = self.client.call(
+            "PROXY_ROTATE_SAFE",
+            exclude_countries=exclude_countries,
+            exclude_tags=list(exclude_tags or []),
+            lane=lane,
+            timeout_ms=3000,
+        )
         if resp and resp.get("status") == "ok":
-            if isinstance(resp.get("data"), dict):
-                self._last_state = resp["data"]
+            self._update_cached_state(resp.get("data"))
             return resp.get("country")
         return None
 
-    def rotate_same_location_or_next(self, exclude_tags: Optional[Set[str]] = None) -> Tuple[Optional[str], Optional[str]]:
-        resp = self.client.call("PROXY_ROTATE_SAME_OR_NEXT", exclude_tags=list(exclude_tags or []), timeout_ms=3000)
+    def rotate_same_location_or_next(
+        self,
+        exclude_tags: Optional[Set[str]] = None,
+        lane: str = "download",
+    ) -> Tuple[Optional[str], Optional[str]]:
+        resp = self.client.call(
+            "PROXY_ROTATE_SAME_OR_NEXT",
+            exclude_tags=list(exclude_tags or []),
+            lane=lane,
+            timeout_ms=3000,
+        )
         if resp and resp.get("status") == "ok":
-            if isinstance(resp.get("data"), dict):
-                self._last_state = resp["data"]
+            self._update_cached_state(resp.get("data"))
             return resp.get("tag"), resp.get("country")
         return None, None
+
+    def report_download_feedback(
+        self,
+        node_tag: Optional[str],
+        speed_kbps: Optional[int] = None,
+        ok: bool = True,
+        error_kind: str = "",
+    ) -> None:
+        try:
+            self.client.call(
+                "PROXY_DOWNLOAD_FEEDBACK",
+                node_tag=node_tag,
+                speed_kbps=speed_kbps,
+                ok=bool(ok),
+                error_kind=str(error_kind or ""),
+                timeout_ms=500,
+            )
+        except Exception:
+            pass
 
 
 class RemoteCookieAdapter:

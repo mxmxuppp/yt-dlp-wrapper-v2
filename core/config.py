@@ -108,6 +108,90 @@ DEFAULT_VIDEO_AUDIO_CODECS: Dict[str, str] = {
 
 DEFAULT_SUBSCRIPTION_URL = "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/clash.yaml"
 
+PROXY_FILTER_LATENCY_CYCLE: List[int] = [500, 800, 1000, 1500, 2000, 3000]
+PROXY_FILTER_MIN_LATENCY_MS: int = 200
+PROXY_FILTER_MAX_LATENCY_MS: int = 5000
+
+DEFAULT_PROXY_FILTERS: Dict[str, Any] = {
+    "check_yt_ping": True,
+    "check_ytm_ping": True,
+    "exclude_host_country": True,
+    "max_latency_ms": 1500,
+    "measure_speed": True,
+    "check_ytm_next": False,
+    "check_ytm_song": False,
+    "check_ytm_videoplayback": False,
+    "check_ytm_region": False,
+    "check_ytm_browse": False,
+}
+
+PROXY_FILTER_PRESETS: Dict[str, Dict[str, Any]] = {
+    "base": {
+        "check_yt_ping": True,
+        "check_ytm_ping": True,
+        "exclude_host_country": True,
+        "max_latency_ms": 1500,
+        "measure_speed": True,
+        "check_ytm_next": False,
+        "check_ytm_song": False,
+        "check_ytm_videoplayback": False,
+        "check_ytm_region": False,
+        "check_ytm_browse": False,
+    },
+    "ytm403": {
+        "check_yt_ping": True,
+        "check_ytm_ping": True,
+        "exclude_host_country": True,
+        "max_latency_ms": 1500,
+        "measure_speed": True,
+        "check_ytm_next": True,
+        "check_ytm_song": False,
+        "check_ytm_videoplayback": True,
+        "check_ytm_region": True,
+        "check_ytm_browse": True,
+    },
+    "strict": {
+        "check_yt_ping": True,
+        "check_ytm_ping": True,
+        "exclude_host_country": True,
+        "max_latency_ms": 1500,
+        "measure_speed": True,
+        "check_ytm_next": True,
+        "check_ytm_song": True,
+        "check_ytm_videoplayback": True,
+        "check_ytm_region": True,
+        "check_ytm_browse": True,
+    },
+}
+
+
+def normalize_proxy_filters(raw: Any) -> Dict[str, Any]:
+    """Normalizes proxy node selection filters with safe bounds and at least one base ping check."""
+    merged: Dict[str, Any] = dict(DEFAULT_PROXY_FILTERS)
+    if isinstance(raw, dict):
+        for key in (
+            "check_yt_ping",
+            "check_ytm_ping",
+            "exclude_host_country",
+            "measure_speed",
+            "check_ytm_next",
+            "check_ytm_song",
+            "check_ytm_videoplayback",
+            "check_ytm_region",
+            "check_ytm_browse",
+        ):
+            if key in raw:
+                merged[key] = bool(raw[key])
+        if "max_latency_ms" in raw:
+            try:
+                lat = int(raw["max_latency_ms"])
+            except (TypeError, ValueError):
+                lat = DEFAULT_PROXY_FILTERS["max_latency_ms"]
+            merged["max_latency_ms"] = max(PROXY_FILTER_MIN_LATENCY_MS, min(PROXY_FILTER_MAX_LATENCY_MS, lat))
+    if not merged["check_yt_ping"] and not merged["check_ytm_ping"]:
+        merged["check_yt_ping"] = True
+    return merged
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     # 1. Post-processing
     "embed_thumbnail": True,
@@ -145,6 +229,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "youtube": False,
         "youtube_music": False,
     },
+    "proxy_filters": dict(DEFAULT_PROXY_FILTERS),
 
     # 5. Windows integration & updates
     "context_menu_enabled": False,
@@ -188,6 +273,7 @@ _SETTINGS_SCHEMA = {
     "proxy_shared_port_enabled": ("Proxy", "SharedPortEnabled", "bool"),
     "proxy_shared_port": ("Proxy", "SharedPort", "int"),
     "direct_services": ("Proxy", "DirectServices", "json"),
+    "proxy_filters": ("Proxy", "NodeFilters", "json"),
 }
 
 
@@ -303,6 +389,7 @@ def load_app_config(store: Optional[RegistryStore] = None) -> Dict[str, Any]:
         cfg: Dict[str, Any] = dict(DEFAULT_CONFIG)
         cfg["video_audio_codecs"] = dict(DEFAULT_VIDEO_AUDIO_CODECS)
         cfg["direct_services"] = dict(DEFAULT_CONFIG["direct_services"])
+        cfg["proxy_filters"] = dict(DEFAULT_PROXY_FILTERS)
         cfg["sub_langs"] = list(DEFAULT_CONFIG["sub_langs"])
 
         for key, (section, reg_name, kind) in _SETTINGS_SCHEMA.items():
@@ -325,6 +412,8 @@ def load_app_config(store: Optional[RegistryStore] = None) -> Dict[str, Any]:
                         "youtube": bool(val.get("youtube", False)),
                         "youtube_music": bool(val.get("youtube_music", False)),
                     }
+                elif key == "proxy_filters" and isinstance(val, dict):
+                    cfg[key] = normalize_proxy_filters(val)
                 elif key == "sub_langs" and isinstance(val, list):
                     langs = [str(x).strip().lower() for x in val if str(x).strip()]
                     if langs:
@@ -366,6 +455,8 @@ def save_app_config(updates: Dict[str, Any], store: Optional[RegistryStore] = No
                     merged = dict(DEFAULT_VIDEO_AUDIO_CODECS)
                     merged.update(val)
                     reg.set_json(section, reg_name, merged)
+                elif key == "proxy_filters" and isinstance(val, dict):
+                    reg.set_json(section, reg_name, normalize_proxy_filters(val))
                 else:
                     reg.set_json(section, reg_name, val)
         return True

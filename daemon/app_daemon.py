@@ -45,6 +45,18 @@ from system.windows_integration import get_target_silent_executable, get_main_py
 
 logger = logging.getLogger("daemon.app_daemon")
 
+# Passive status/polling IPC commands must NOT reset idle timers for background supervisors.
+_PASSIVE_IPC_CMDS = frozenset({
+    "PING",
+    "GET_STATE",
+    "PROXY_GET_STATE",
+    "PROXY_SYNC_STATUS",
+    "PROXY_MEASURE_PINGS",
+    "COOKIE_EXTRACT_STATUS",
+    "YTDLP_UPDATE_STATUS",
+    "APP_UPDATE_STATUS",
+})
+
 
 def trim_current_process_memory() -> None:
     """Calls EmptyWorkingSet on the current process to keep background RAM minimal."""
@@ -166,7 +178,7 @@ class AppDaemon:
         return (time.time() - self.proxy_supervisor.last_user_activity) >= USER_INACTIVITY_THRESHOLD
 
     def _get_scraper_proxy_url(self) -> Optional[str]:
-        if self.proxy_manager.enabled and self.proxy_manager.nodes:
+        if self.proxy_manager.enabled and self.proxy_manager.has_any_nodes():
             if self.proxy_manager.ensure_running():
                 return self.proxy_manager.http_proxy_url
         return None
@@ -231,15 +243,19 @@ class AppDaemon:
         if not self.tray:
             return
         pm = self.proxy_manager
-        if pm.is_syncing:
+        if pm.is_syncing and pm.sync_mode == "manual" and not pm.is_running:
             proxy_str = "Прокси: SYNC..."
         elif not pm.enabled:
             proxy_str = "Прокси: OFF"
-        elif not pm.nodes:
+        elif not pm.has_any_nodes():
             proxy_str = "Прокси: NO NODES"
         elif pm.is_running:
-            port_suffix = f" :{pm.shared_port}" if (pm.shared_port_enabled and pm.runner.active_shared_port) else ""
-            proxy_str = f"Прокси: ON ({pm.current_country}{port_suffix})"
+            if pm.shared_port_enabled and pm.runner.active_shared_port:
+                port_suffix = f" | :{pm.shared_port} {pm.shared_country}"
+            else:
+                port_suffix = ""
+            sync_suffix = " [SYNC]" if (pm.is_syncing and pm.sync_mode == "manual") else ""
+            proxy_str = f"Прокси: ON ({pm.current_country}{port_suffix}){sync_suffix}"
         else:
             proxy_str = "Прокси: OFF"
 
@@ -351,7 +367,8 @@ class AppDaemon:
 
     def _handle_ipc_command(self, req: Dict[str, Any]) -> Dict[str, Any]:
         cmd = str(req.get("cmd") or "").upper()
-        self.proxy_supervisor.record_user_activity()
+        if cmd not in _PASSIVE_IPC_CMDS:
+            self.proxy_supervisor.record_user_activity()
 
         if cmd == "PING":
             return {"status": "ok", "pong": True, "pid": os.getpid()}
@@ -411,7 +428,7 @@ class AppDaemon:
             ok = self.copy_last_download_from_tray() if path else False
             return {"status": "ok", "ok": ok, "filepath": path or ""}
 
-        # --- Proxy RPCs ---
+        # --- Proxy RPCs (Dual-Lane + Multi-Profile) ---
         if cmd == "PROXY_GET_STATE":
             return {"status": "ok", "data": self.proxy_manager.get_state_dict()}
 
@@ -424,44 +441,53 @@ class AppDaemon:
             return {"status": "ok", "data": self._cmd_proxy_toggle()}
 
         if cmd == "PROXY_ROTATE":
-            c = self.proxy_manager.rotate_next()
+            lane = str(req.get("lane") or "download").lower()
+            excl = set(req.get("exclude_tags") or [])
+            c = self.proxy_manager.rotate_next(lane=lane, exclude_tags=excl or None)
             self._refresh_tray_status()
-            return {"status": "ok", "country": c, "data": self.proxy_manager.get_state_dict()}
+            return {"status": "ok", "country": c, "lane": lane, "data": self.proxy_manager.get_state_dict()}
 
         if cmd == "PROXY_ROTATE_SAFE":
-            c = self.proxy_manager.rotate_safe_region(exclude_countries=req.get("exclude_countries"))
+            lane = str(req.get("lane") or "download").lower()
+            excl_t = set(req.get("exclude_tags") or [])
+            c = self.proxy_manager.rotate_safe_region(
+                exclude_countries=req.get("exclude_countries"),
+                exclude_tags=excl_t or None,
+                lane=lane,
+            )
             self._refresh_tray_status()
-            return {"status": "ok", "country": c, "data": self.proxy_manager.get_state_dict()}
+            return {"status": "ok", "country": c, "lane": lane, "data": self.proxy_manager.get_state_dict()}
 
         if cmd == "PROXY_ROTATE_SAME_OR_NEXT":
+            lane = str(req.get("lane") or "download").lower()
             exclude = set(req.get("exclude_tags") or [])
-            tag, c = self.proxy_manager.rotate_same_location_or_next(exclude_tags=exclude)
+            tag, c = self.proxy_manager.rotate_same_location_or_next(exclude_tags=exclude, lane=lane)
             self._refresh_tray_status()
-            return {"status": "ok", "tag": tag, "country": c, "data": self.proxy_manager.get_state_dict()}
+            return {"status": "ok", "tag": tag, "country": c, "lane": lane, "data": self.proxy_manager.get_state_dict()}
 
         if cmd == "PROXY_SWITCH_NODE":
-            ok = self.proxy_manager.switch_to_node(str(req.get("tag") or ""))
+            lane = str(req.get("lane") or "download").lower()
+            ok = self.proxy_manager.switch_lane_node(str(req.get("tag") or ""), lane=lane)
             self._refresh_tray_status()
-            return {"status": "ok", "ok": ok, "data": self.proxy_manager.get_state_dict()}
+            return {"status": "ok", "ok": ok, "lane": lane, "data": self.proxy_manager.get_state_dict()}
 
         if cmd == "PROXY_CYCLE_REGION":
-            regions = self.proxy_manager.get_available_regions()
+            lane = str(req.get("lane") or "download").lower()
+            regions = self.proxy_manager.get_available_regions(lane=lane)
             if not regions:
-                return {"status": "ok", "ok": False, "country": None, "data": self.proxy_manager.get_state_dict()}
-            cur = self.proxy_manager.current_country
+                return {"status": "ok", "ok": False, "country": None, "lane": lane, "data": self.proxy_manager.get_state_dict()}
+            cur = self.proxy_manager.shared_country if lane == "shared" else self.proxy_manager.current_country
             next_c = regions[(regions.index(cur) + 1) % len(regions)] if cur in regions else regions[0]
-            ok = self.proxy_manager.switch_to_region(next_c)
+            ok = self.proxy_manager.switch_to_region(next_c, lane=lane)
             self._refresh_tray_status()
-            return {"status": "ok", "ok": ok, "country": next_c, "data": self.proxy_manager.get_state_dict()}
+            return {"status": "ok", "ok": ok, "country": next_c, "lane": lane, "data": self.proxy_manager.get_state_dict()}
 
         if cmd == "PROXY_SET_SOURCE":
-            st = str(req.get("source_type") or "url").lower()
-            if st not in ("url", "custom"):
-                st = "url"
-            self.proxy_manager.source_type = st
-            if req.get("subscription_url"):
-                self.proxy_manager.subscription_url = str(req["subscription_url"]).strip()
-            self.proxy_manager.save()
+            self.proxy_manager.set_source_config(
+                source_type=str(req.get("source_type") or "url"),
+                subscription_url=req.get("subscription_url"),
+                profile_id=req.get("profile_id"),
+            )
             return {"status": "ok", "data": self.proxy_manager.get_state_dict()}
 
         if cmd == "PROXY_TOGGLE_DIRECT":
@@ -481,14 +507,161 @@ class AppDaemon:
             return {"status": "ok", "ok": ok, "error": err, "data": self.proxy_manager.get_state_dict()}
 
         if cmd == "PROXY_MEASURE_PINGS":
-            return {"status": "ok", "data": self.proxy_manager.measure_current_pings()}
+            lane = str(req.get("lane") or "download").lower()
+            return {"status": "ok", "data": self.proxy_manager.measure_current_pings(lane=lane)}
+
+        if cmd == "PROXY_DOWNLOAD_FEEDBACK":
+            self.proxy_manager.record_download_feedback(
+                node_tag=req.get("node_tag"),
+                speed_kbps=req.get("speed_kbps"),
+                ok=bool(req.get("ok", True)),
+                error_kind=str(req.get("error_kind") or ""),
+            )
+            return {"status": "ok"}
 
         if cmd == "PROXY_GET_CUSTOM":
-            return {"status": "ok", "text": self.proxy_manager.get_custom_proxies_text()}
+            return {"status": "ok", "text": self.proxy_manager.get_custom_proxies_text(profile_id=req.get("profile_id"))}
 
         if cmd == "PROXY_SET_CUSTOM":
-            comp_bytes = self.proxy_manager.set_custom_proxies_text(str(req.get("text") or ""))
+            comp_bytes = self.proxy_manager.set_custom_proxies_text(
+                str(req.get("text") or ""),
+                profile_id=req.get("profile_id"),
+            )
             return {"status": "ok", "compressed_bytes": comp_bytes}
+
+        if cmd == "PROXY_GET_FILTERS":
+            pid = req.get("profile_id")
+            return {
+                "status": "ok",
+                "filters": self.proxy_manager.get_node_filters(profile_id=pid),
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_SET_FILTERS":
+            ok, err, filters = self.proxy_manager.update_node_filters(
+                req.get("filters") or {},
+                profile_id=req.get("profile_id"),
+            )
+            return {
+                "status": "ok",
+                "ok": ok,
+                "error": err,
+                "filters": filters,
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_APPLY_FILTER_PRESET":
+            ok, err, filters = self.proxy_manager.apply_filter_preset(
+                str(req.get("preset") or ""),
+                profile_id=req.get("profile_id"),
+            )
+            return {
+                "status": "ok",
+                "ok": ok,
+                "error": err,
+                "filters": filters,
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_RESET_FILTERS":
+            filters = self.proxy_manager.reset_node_filters(profile_id=req.get("profile_id"))
+            return {
+                "status": "ok",
+                "ok": True,
+                "filters": filters,
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_TEST_FILTERS":
+            lane = str(req.get("lane") or "download").lower()
+            res = self.proxy_manager.test_current_node_filters(lane=lane)
+            return {"status": "ok", "data": res}
+
+        # --- Multi-Profile Management RPCs ---
+        if cmd == "PROXY_LIST_PROFILES":
+            return {
+                "status": "ok",
+                "profiles": self.proxy_manager.list_profiles(),
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_CREATE_PROFILE":
+            ok, err, prof = self.proxy_manager.create_profile(
+                name=str(req.get("name") or ""),
+                source_type=str(req.get("source_type") or "url"),
+                subscription_url=req.get("subscription_url"),
+                custom_text=req.get("custom_text"),
+                filters=req.get("filters"),
+                preset=req.get("preset"),
+                auto_refresh=bool(req.get("auto_refresh", True)),
+                refresh_interval_min=int(req.get("refresh_interval_min") or 45),
+            )
+            return {
+                "status": "ok",
+                "ok": ok,
+                "error": err,
+                "profile_id": prof.id if prof else "",
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_UPDATE_PROFILE":
+            ok, err = self.proxy_manager.update_profile(
+                profile_id=str(req.get("profile_id") or ""),
+                name=req.get("name"),
+                source_type=req.get("source_type"),
+                subscription_url=req.get("subscription_url"),
+                auto_refresh=req.get("auto_refresh"),
+                refresh_interval_min=req.get("refresh_interval_min"),
+            )
+            return {
+                "status": "ok",
+                "ok": ok,
+                "error": err,
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_DUPLICATE_PROFILE":
+            ok, err, dup = self.proxy_manager.duplicate_profile(
+                profile_id=str(req.get("profile_id") or ""),
+                new_name=req.get("new_name"),
+            )
+            return {
+                "status": "ok",
+                "ok": ok,
+                "error": err,
+                "profile_id": dup.id if dup else "",
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_DELETE_PROFILE":
+            ok, err = self.proxy_manager.delete_profile(str(req.get("profile_id") or ""))
+            self._refresh_tray_status()
+            return {
+                "status": "ok",
+                "ok": ok,
+                "error": err,
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_SET_ACTIVE_PROFILE":
+            ok, err = self.proxy_manager.set_active_profile(str(req.get("profile_id") or ""))
+            self._refresh_tray_status()
+            return {
+                "status": "ok",
+                "ok": ok,
+                "error": err,
+                "data": self.proxy_manager.get_state_dict(),
+            }
+
+        if cmd == "PROXY_SET_SHARED_PROFILE":
+            ok, err = self.proxy_manager.set_shared_profile(req.get("profile_id"))
+            self._refresh_tray_status()
+            return {
+                "status": "ok",
+                "ok": ok,
+                "error": err,
+                "data": self.proxy_manager.get_state_dict(),
+            }
 
         if cmd == "PROXY_SYNC_START":
             return self._cmd_proxy_sync_start(req)
@@ -752,37 +925,54 @@ class AppDaemon:
         return {"status": "error", "error": f"Unknown command: {cmd}"}
 
     def _cmd_proxy_toggle(self) -> Dict[str, Any]:
-        pm = self.proxy_manager
-        pm.enabled = not pm.enabled
-        if pm.enabled and pm.nodes:
-            pm.start(worker_count=0)
-        elif not pm.enabled and pm.is_running:
-            pm.stop()
-        pm.save()
+        self.proxy_manager.toggle_enabled()
         self._refresh_tray_status()
-        return pm.get_state_dict()
+        return self.proxy_manager.get_state_dict()
 
     def _cmd_proxy_sync_start(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        if self.proxy_manager.is_syncing:
-            return {"status": "ok", "started": False, "error": "Обновление уже выполняется"}
+        pm = self.proxy_manager
+        # Preempt a gentle background sync immediately when the user triggers a manual turbo refresh.
+        if pm.is_syncing and pm.sync_mode == "background":
+            pm.cancel_sync()
+            deadline = time.monotonic() + 2.0
+            while pm.is_syncing and time.monotonic() < deadline:
+                time.sleep(0.05)
 
+        target_pid = req.get("profile_id") or pm.active_profile_id
         with self._lock:
-            self._sync_state = {"running": True, "stage": "pinging", "current": 0, "total": 0, "working": 0, "result": None}
+            if self._sync_state.get("running") or pm.is_syncing:
+                return {"status": "ok", "started": False, "error": "Обновление уже выполняется"}
+            has_deep = pm.has_active_deep_filters(pm.get_node_filters(profile_id=target_pid))
+            self._sync_state = {
+                "running": True,
+                "mode": "manual",
+                "profile_id": target_pid,
+                "stage": "fetching",
+                "current": 0,
+                "total": 0,
+                "working": 0,
+                "has_deep_filters": has_deep,
+                "result": None,
+            }
 
         def _worker():
-            def _on_ping(cur: int, tot: int, wrk: int):
+            def _on_stage(stage: str, cur: int, tot: int, wrk: int) -> None:
                 with self._lock:
-                    self._sync_state.update({"stage": "pinging", "current": cur, "total": tot, "working": wrk})
+                    upd: Dict[str, Any] = {
+                        "stage": stage,
+                        "current": cur,
+                        "total": tot,
+                    }
+                    if stage in ("tcp", "pinging", "speed") or wrk > 0:
+                        upd["working"] = wrk
+                    self._sync_state.update(upd)
 
-            def _on_egress(cur: int, tot: int):
-                with self._lock:
-                    self._sync_state.update({"stage": "egress", "current": cur, "total": tot})
-
-            res = self.proxy_manager.sync_nodes(
+            res = pm.sync_nodes(
                 source_type=req.get("source_type"),
                 subscription_url=req.get("subscription_url"),
-                progress_callback=_on_ping,
-                egress_callback=_on_egress,
+                profile_id=target_pid,
+                mode="manual",
+                stage_callback=_on_stage,
             )
             with self._lock:
                 self._sync_state.update({"running": False, "stage": "done", "result": res})
@@ -790,7 +980,7 @@ class AppDaemon:
             trim_current_process_memory()
 
         threading.Thread(target=_worker, name="DaemonProxySync", daemon=True).start()
-        return {"status": "ok", "started": True}
+        return {"status": "ok", "started": True, "profile_id": target_pid}
 
     def _cmd_cookie_extract_start(self, allow_restart: bool) -> Dict[str, Any]:
         with self._lock:

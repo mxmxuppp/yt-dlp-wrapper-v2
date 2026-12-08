@@ -92,7 +92,7 @@ class Downloader:
         tracker.emit(DownloadProgress(status=DownloadStatus.PREPARING, step_description="Инициализация загрузки"))
 
         pm = self.proxy_provider
-        if pm and getattr(pm, "is_syncing", False) is True:
+        if pm and getattr(pm, "is_syncing", False) is True and not getattr(pm, "is_running", False):
             return DownloadResult(
                 success=False,
                 error_message="Загрузка временно недоступна: выполняется обновление пула прокси...",
@@ -108,6 +108,10 @@ class Downloader:
                     pm.switch_to_node(inherited_node_tag)
             except Exception:
                 pass
+
+        active_node_tag: Optional[str] = inherited_node_tag or (
+            getattr(pm, "current_node_tag", None) if pm else None
+        )
 
         target_dir = Path(output_dir or cfg.get("last_directory") or (Path.home() / "Downloads")).resolve()
         task_id = uuid.uuid4().hex[:10]
@@ -286,7 +290,11 @@ class Downloader:
 
                 if ram_res is not None:
                     final_p, total_sz, ram_info = ram_res
-                    elapsed = round(time.time() - t0, 1)
+                    elapsed_raw = max(0.2, time.time() - t0)
+                    elapsed = round(elapsed_raw, 1)
+                    if initial_proxy and total_sz >= 64 * 1024:
+                        sp_kbps = max(1, min(2_000_000, int((total_sz / 1024.0) / elapsed_raw)))
+                        self._report_proxy_feedback(pm, active_node_tag, speed_kbps=sp_kbps, ok=True)
                     tracker.emit(DownloadProgress(
                         status=DownloadStatus.COMPLETED,
                         percentage=100.0,
@@ -331,12 +339,12 @@ class Downloader:
                     pre_extracted_info=info_to_pass,
                 )
 
-            # Escalation ladder
-            max_attempts = 5
+            # Escalation ladder (alternates client step + DOWNLOAD-lane proxy rotation on 403/network errors)
+            max_attempts = 6
             last_err: Optional[Exception] = None
             tried_tags: Set[str] = set()
-            if inherited_node_tag:
-                tried_tags.add(inherited_node_tag)
+            if active_node_tag:
+                tried_tags.add(active_node_tag)
 
             current_opts = dict(ydl_opts)
             fallback_formats = (
@@ -352,14 +360,17 @@ class Downloader:
                 ["web"],
             ]
             client_idx = 0
+            client_steps_on_ip = 0
             cookies_stripped = False
             info: Dict[str, Any] = {}
             warnings: List[str] = []
+            dl_attempt_t0 = time.time()
 
             tracker.emit(DownloadProgress(status=DownloadStatus.PREPARING, step_description="Согласование медиапотоков"))
             for attempt in range(1, max_attempts + 1):
                 if c_event.is_set():
                     raise DownloadCancelledError("Загрузка отменена")
+                dl_attempt_t0 = time.time()
                 try:
                     info, warnings = _execute_with_opts(current_opts, use_pre_extracted=(attempt == 1))
                     last_err = None
@@ -372,6 +383,8 @@ class Downloader:
                     last_err = err
                     err_msg = str(err).lower()
                     if attempt == max_attempts:
+                        if current_opts.get("proxy"):
+                            self._report_proxy_feedback(pm, active_node_tag, ok=False, error_kind=err_msg[:80])
                         break
                     # Deterministic post-processing / FFmpeg errors will not be fixed by rotating proxies or clients
                     if any(k in err_msg for k in ("postprocessing:", "ffmpeg worker")):
@@ -386,6 +399,9 @@ class Downloader:
                         current_opts["proxy"] = fallback_proxy
                         current_opts["retries"] = 10
                         current_opts["socket_timeout"] = 15.0
+                        active_node_tag = getattr(pm, "current_node_tag", None) if pm else active_node_tag
+                        if active_node_tag:
+                            tried_tags.add(active_node_tag)
                         continue
 
                     if not cookies_stripped and any(k in err_msg for k in ("no longer valid", "confirm your age", "bot", "sign in", "cookie")):
@@ -397,10 +413,39 @@ class Downloader:
                         continue
 
                     if any(k in err_msg for k in ("403", "reload", "n-sig", "player", "signature")):
-                        client_idx += 1
-                        if client_idx < len(client_ladder):
+                        # Try at most 1 client fallback on the current IP; then rotate DOWNLOAD-lane proxy
+                        # immediately so an IP-banned node does not burn all attempts.
+                        if client_steps_on_ip < 1 and (client_idx + 1) < len(client_ladder):
+                            client_idx += 1
+                            client_steps_on_ip += 1
                             current_opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = list(client_ladder[client_idx])
-                            if c_event.wait(0.4):
+                            if c_event.wait(0.35):
+                                raise DownloadCancelledError("Загрузка отменена")
+                            continue
+
+                        if pm and hasattr(pm, "rotate_same_location_or_next"):
+                            if current_opts.get("proxy"):
+                                self._report_proxy_feedback(pm, active_node_tag, ok=False, error_kind="403")
+                            new_tag, _ = pm.rotate_same_location_or_next(exclude_tags=tried_tags)
+                            if new_tag:
+                                tried_tags.add(new_tag)
+                                active_node_tag = new_tag
+                                px = getattr(pm, "http_proxy_url", None) or fallback_proxy
+                                if px:
+                                    current_opts["proxy"] = px
+                                client_idx = 0
+                                client_steps_on_ip = 0
+                                current_opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = list(client_ladder[0])
+                                current_opts["retries"] = 10
+                                current_opts["socket_timeout"] = 15.0
+                                if c_event.wait(0.35):
+                                    raise DownloadCancelledError("Загрузка отменена")
+                                continue
+
+                        if (client_idx + 1) < len(client_ladder):
+                            client_idx += 1
+                            current_opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = list(client_ladder[client_idx])
+                            if c_event.wait(0.35):
                                 raise DownloadCancelledError("Загрузка отменена")
                             continue
 
@@ -413,15 +458,19 @@ class Downloader:
                             continue
 
                     if pm and hasattr(pm, "rotate_same_location_or_next"):
+                        if current_opts.get("proxy"):
+                            self._report_proxy_feedback(pm, active_node_tag, ok=False, error_kind="timeout")
                         new_tag, _ = pm.rotate_same_location_or_next(exclude_tags=tried_tags)
                         if new_tag:
                             tried_tags.add(new_tag)
+                            active_node_tag = new_tag
                             px = getattr(pm, "http_proxy_url", None) or fallback_proxy
                             if px:
                                 current_opts["proxy"] = px
+                            client_steps_on_ip = 0
                             current_opts["retries"] = 10
                             current_opts["socket_timeout"] = 15.0
-                            if c_event.wait(0.4):
+                            if c_event.wait(0.35):
                                 raise DownloadCancelledError("Загрузка отменена")
                             continue
 
@@ -465,6 +514,10 @@ class Downloader:
 
             total_sz = sum(f.stat().st_size for f in moved_files if f.exists())
             elapsed = round(time.time() - t0, 1)
+            if current_opts.get("proxy") and total_sz >= 64 * 1024:
+                dl_elapsed = max(0.25, time.time() - dl_attempt_t0)
+                sp_kbps = max(1, min(2_000_000, int((total_sz / 1024.0) / dl_elapsed)))
+                self._report_proxy_feedback(pm, active_node_tag, speed_kbps=sp_kbps, ok=True)
             final_path = str(moved_files[0]) if len(moved_files) == 1 else str(target_dir)
             disp_name = moved_files[0].name if len(moved_files) == 1 else f"{len(moved_files)} файлов"
 
@@ -503,6 +556,24 @@ class Downloader:
             tracker.stop_heartbeat()
             if staging_info and staging_info.staging_dir.exists():
                 cleanup_staging_dir(staging_info.staging_dir)
+
+    @staticmethod
+    def _report_proxy_feedback(
+        pm: Optional[Any],
+        node_tag: Optional[str],
+        speed_kbps: Optional[int] = None,
+        ok: bool = True,
+        error_kind: str = "",
+    ) -> None:
+        if not pm:
+            return
+        fn = getattr(pm, "report_download_feedback", None) or getattr(pm, "record_download_feedback", None)
+        if not callable(fn):
+            return
+        try:
+            fn(node_tag=node_tag, speed_kbps=speed_kbps, ok=ok, error_kind=error_kind)
+        except Exception:
+            pass
 
     @staticmethod
     def _find_final_media_files(directory: Path) -> List[Path]:

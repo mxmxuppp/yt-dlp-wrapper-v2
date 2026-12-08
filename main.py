@@ -19,13 +19,20 @@ import logging
 import traceback
 from pathlib import Path
 
-# 0. Instant isolated FFmpeg worker intercept BEFORE any heavy imports
+# 0. Instant isolated worker intercepts BEFORE any heavy imports
 if len(sys.argv) > 1 and sys.argv[1] == "--ffmpeg-worker":
     _proj = Path(__file__).resolve().parent
     if str(_proj) not in sys.path:
         sys.path.insert(0, str(_proj))
     from downloader.ffmpeg_worker import run_worker_cli
     sys.exit(run_worker_cli(sys.argv[2:]))
+
+if len(sys.argv) > 1 and sys.argv[1] == "--proxy-sync-worker":
+    _proj = Path(__file__).resolve().parent
+    if str(_proj) not in sys.path:
+        sys.path.insert(0, str(_proj))
+    from network.sync_worker import run_sync_worker_cli
+    sys.exit(run_sync_worker_cli())
 
 _PROJECT_ROOT = Path(__file__).resolve().parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -36,6 +43,7 @@ if sys.platform == "win32":
     _raw_args = sys.argv[1:]
     _CLI_ONLY_FLAGS = {
         "--ffmpeg-worker",
+        "--proxy-sync-worker",
         "--daemon",
         "--autostart",
         "--install-menu",

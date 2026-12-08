@@ -26,6 +26,8 @@ import daemon.cookie_supervisor
 import daemon.ytdlp_supervisor
 import daemon.app_update_supervisor
 import daemon.app_daemon
+import network.proxy_probe
+import network.sync_worker
 
 forbidden = [
     "webview", "clr", "pythonnet", "yt_dlp", "PIL", "mutagen",

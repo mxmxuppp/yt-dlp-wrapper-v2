@@ -351,15 +351,29 @@
 
       <div class="terminal-status-box">
         <div class="status-line">
-          <span class="status-key">Статус sing-box:</span>
-          <span id="proxy-status-process" class="dim-text">[Остановлен]</span>
+          <span class="status-key">Статус sing-box / Профиль:</span>
+          <span>
+            <span id="proxy-status-process" class="dim-text">[Остановлен]</span>
+            <button type="button" id="btn-px-open-profiles" class="bracket-btn cyan" title="Управление профилями прокси [P]">[Основной]</button>
+          </span>
         </div>
         <div class="status-line">
-          <span class="status-key">Страна и нода:</span>
+          <span class="status-key">Загрузки (12211):</span>
           <span id="proxy-status-node" class="white-text">NO NODES</span>
         </div>
         <div class="status-line">
-          <span class="status-key">Рабочих нод (сжато в реестре):</span>
+          <span class="status-key">Порт 10808 (YTM):</span>
+          <span class="status-right-group">
+            <span id="proxy-status-shared" class="dim-text">[Выключен]</span>
+            <span class="direct-toggles" style="margin-left: 6px;">
+              <button type="button" id="btn-rotate-shared" class="bracket-btn cyan hidden" title="Сменить ноду на порту 10808 (не трогая загрузки)">[Нода 10808]</button>
+              <button type="button" id="btn-copy-shared-http" class="bracket-btn hidden" title="Скопировать HTTP-прокси для браузера / YTM">[HTTP]</button>
+              <button type="button" id="btn-copy-shared-socks" class="bracket-btn hidden" title="Скопировать SOCKS5-прокси для клиента">[SOCKS5]</button>
+            </span>
+          </span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Рабочих нод (в профиле):</span>
           <span id="proxy-status-pool" class="cyan-text">0</span>
         </div>
         <div class="status-line">
@@ -369,14 +383,6 @@
         <div class="status-line">
           <span class="status-key">Задержка сети:</span>
           <span id="proxy-pings-display" class="dim-text">—</span>
-        </div>
-        <div class="status-line">
-          <span class="status-key">Общий порт (HTTP/SOCKS5):</span>
-          <span id="proxy-status-shared" class="dim-text">[Выключен]</span>
-          <span class="direct-toggles" style="margin-left: 6px;">
-            <button id="btn-copy-shared-http" class="bracket-btn hidden" title="Скопировать HTTP-прокси для клиента">[HTTP]</button>
-            <button id="btn-copy-shared-socks" class="bracket-btn hidden" title="Скопировать SOCKS5-прокси для клиента">[SOCKS5]</button>
-          </span>
         </div>
         <div id="proxy-sync-indicator" class="sync-banner yellow-text hidden">
           [~] Идет обновление и проверка пула прокси...
@@ -389,7 +395,7 @@
           <button id="btn-px-toggle" class="bracket-toggle">[ ВКЛ ]</button>
         </div>
         <div class="setting-row clickable" id="row-px-rotate">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 6.5A5.2 5.2 0 0 0 3.5 5"/><path d="M3 2.5V5.5h3"/><path d="M3 9.5A5.2 5.2 0 0 0 12.5 11"/><path d="M13 13.5v-3h-3"/></svg><span class="cyan-text">[2]</span> Сменить ноду:</span>
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 6.5A5.2 5.2 0 0 0 3.5 5"/><path d="M3 2.5V5.5h3"/><path d="M3 9.5A5.2 5.2 0 0 0 12.5 11"/><path d="M13 13.5v-3h-3"/></svg><span class="cyan-text">[2]</span> Сменить ноду (загрузки):</span>
           <span class="cyan-text">Следующая рабочая нода</span>
         </div>
         <div class="setting-row clickable" id="row-px-region">
@@ -408,7 +414,7 @@
           </span>
         </div>
         <div class="setting-row clickable" id="row-px-sync">
-          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[6]</span> Обновить пул прокси:</span>
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7"/><path d="M5 6.5L8 9.5l3-3"/><path d="M3 12.5h10"/></svg><span class="cyan-text">[6]</span> Обновить пул (турбо):</span>
           <span id="val-px-last-sync" class="green-text">Проверить и сжать</span>
         </div>
         <div class="setting-row clickable" id="row-px-custom">
@@ -421,6 +427,14 @@
             <button id="btn-px-shared-toggle" class="bracket-toggle">[ ВЫКЛ ]</button>
             <button id="btn-px-shared-port" class="bracket-btn cyan" title="Изменить номер общего порта">[Порт: 10808]</button>
           </span>
+        </div>
+        <div class="setting-row clickable" id="row-px-filters">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11l-4.2 4.8v4.2l-2.6-1.3V8.3L2.5 3.5z"/></svg><span class="cyan-text">[9]</span> Фильтры отбора нод:</span>
+          <span id="val-px-filters-summary" class="dim-text">Базовые (1500ms)</span>
+        </div>
+        <div class="setting-row clickable" id="row-px-profiles">
+          <span class="setting-key"><svg class="ui-icon row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="3.5" rx="0.6"/><rect x="2" y="7.5" width="12" height="3.5" rx="0.6"/><path d="M4.5 13.5h7"/></svg><span class="cyan-text">[P]</span> Профили прокси:</span>
+          <span id="val-px-profiles-summary" class="cyan-text">Основной (1)</span>
         </div>
         <div class="setting-row clickable hidden" id="row-px-cancel-sync">
           <span class="setting-key"><span class="red-text">[c]</span> Отменить обновление прокси</span>
@@ -439,6 +453,132 @@
         <button id="btn-custom-px-save" class="bracket-btn cyan">[ Сохранить и выбрать источником ]</button>
         <button id="btn-custom-px-import" class="bracket-btn">[ Импорт из файла... ]</button>
         <button id="btn-custom-px-url-mode" class="bracket-btn">[ Вернуть URL-подписку ]</button>
+      </div>
+    </section>
+
+    <!-- Screen 10c: Proxy Node Selection Filters -->
+    <section id="screen-settings-proxy-filters" class="screen-view">
+      <div class="section-title cyan-text">Фильтры отбора прокси-нод</div>
+
+      <div class="terminal-status-box">
+        <div class="status-line">
+          <span class="status-key">Профиль / Нода (12211):</span>
+          <span id="pxf-active-node" class="white-text">—</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Пресеты отбора:</span>
+          <span class="segmented-choices">
+            <button type="button" id="btn-pxf-preset-base" class="seg-choice" title="YT/YTM пинг, GeoIP и замер скорости CDN">[Базовый]</button>
+            <span class="seg-sep">│</span>
+            <button type="button" id="btn-pxf-preset-ytm403" class="seg-choice" title="Базовый + защита от 403 на YTM (next, browse, region, videoplayback) и замер скорости">[YTM + 403]</button>
+            <span class="seg-sep">│</span>
+            <button type="button" id="btn-pxf-preset-strict" class="seg-choice" title="Все проверки YTM + Genius song + защита от 403 и геоблока">[Строгий]</button>
+          </span>
+        </div>
+      </div>
+
+      <div class="settings-list">
+        <div class="filter-group-label dim-text">Базовые критерии и скорость</div>
+        <div class="setting-row clickable" id="row-pxf-yt-ping">
+          <span class="setting-key"><span class="cyan-text">[1]</span> Пинг YouTube <span class="dim-text">(generate_204)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-check_yt_ping" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-yt-ping" class="bracket-toggle">[ ВКЛ ]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable" id="row-pxf-ytm-ping">
+          <span class="setting-key"><span class="cyan-text">[2]</span> Пинг YouTube Music <span class="dim-text">(generate_204)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-check_ytm_ping" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-ytm-ping" class="bracket-toggle">[ ВКЛ ]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable" id="row-pxf-exclude-host">
+          <span class="setting-key"><span class="cyan-text">[3]</span> Исключать страну / IP хоста <span class="dim-text">(GeoIP)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-exclude_host_country" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-exclude-host" class="bracket-toggle">[ ВКЛ ]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable" id="row-pxf-max-latency">
+          <span class="setting-key"><span class="cyan-text">[4]</span> Макс. задержка отбора:</span>
+          <span id="val-pxf-max-latency" class="setting-val cyan-text">1500 ms</span>
+        </div>
+        <div class="setting-row clickable" id="row-pxf-measure-speed">
+          <span class="setting-key"><span class="cyan-text">[A]</span> Замер скорости CDN <span class="dim-text">(ранжирование МБ/с)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-measure_speed" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-measure-speed" class="bracket-toggle">[ ВКЛ ]</button>
+          </span>
+        </div>
+
+        <div class="filter-group-label dim-text">YouTube Music и защита от 403</div>
+        <div class="setting-row clickable" id="row-pxf-ytm-next">
+          <span class="setting-key"><span class="cyan-text">[5]</span> YTM <span class="white-text">next</span> лист <span class="dim-text">(без 403)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-check_ytm_next" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-ytm-next" class="bracket-toggle off">[ ВЫКЛ ]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable" id="row-pxf-ytm-song">
+          <span class="setting-key"><span class="cyan-text">[6]</span> Genius <span class="white-text">song</span> лист <span class="dim-text">(без 403)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-check_ytm_song" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-ytm-song" class="bracket-toggle off">[ ВЫКЛ ]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable" id="row-pxf-ytm-videoplayback">
+          <span class="setting-key"><span class="cyan-text">[7]</span> Поток <span class="white-text">videoplayback</span> <span class="dim-text">(CDN / аудио)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-check_ytm_videoplayback" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-ytm-videoplayback" class="bracket-toggle off">[ ВЫКЛ ]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable" id="row-pxf-ytm-region">
+          <span class="setting-key"><span class="cyan-text">[8]</span> Регион YouTube Music <span class="dim-text">(доступность)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-check_ytm_region" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-ytm-region" class="bracket-toggle off">[ ВЫКЛ ]</button>
+          </span>
+        </div>
+        <div class="setting-row clickable" id="row-pxf-ytm-browse">
+          <span class="setting-key"><span class="cyan-text">[9]</span> YTM <span class="white-text">browse</span> API <span class="dim-text">(главная, без 403)</span>:</span>
+          <span class="filter-row-right">
+            <span id="pxf-res-check_ytm_browse" class="filter-probe-badge hidden"></span>
+            <button type="button" id="btn-pxf-ytm-browse" class="bracket-toggle off">[ ВЫКЛ ]</button>
+          </span>
+        </div>
+      </div>
+
+      <div class="action-row">
+        <button type="button" id="btn-pxf-test" class="bracket-btn cyan">[T] Проверить (12211)</button>
+        <button type="button" id="btn-pxf-test-shared" class="bracket-btn green hidden">[Y] Проверить (10808)</button>
+        <button type="button" id="btn-pxf-sync" class="bracket-btn green">[S] Обновить пул</button>
+        <button type="button" id="btn-pxf-reset" class="bracket-btn dim-text">[R] Сбросить</button>
+      </div>
+    </section>
+
+    <!-- Screen 10d: Proxy Profiles Manager (Multi-Profile & Dual-Lane Role Binding) -->
+    <section id="screen-settings-proxy-profiles" class="screen-view">
+      <div class="section-title cyan-text">Профили прокси (мультипрофиль и роли)</div>
+
+      <div class="terminal-status-box">
+        <div class="status-line">
+          <span class="status-key">Загрузки (12211):</span>
+          <span id="pxp-active-label" class="cyan-text">Основной</span>
+        </div>
+        <div class="status-line">
+          <span class="status-key">Порт 10808 (YouTube Music):</span>
+          <span id="pxp-shared-label" class="green-text">Как активный (отдельная нода)</span>
+        </div>
+      </div>
+
+      <div id="proxy-profiles-list" class="scrollable-selection-list profiles-list"></div>
+
+      <div class="action-row">
+        <button type="button" id="btn-pxp-new-url" class="bracket-btn cyan">[+ Новый профиль (URL)]</button>
+        <button type="button" id="btn-pxp-new-custom" class="bracket-btn">[+ Новый (Свой список)]</button>
+        <button type="button" id="btn-pxp-shared-same" class="bracket-btn dim-text hidden">[10808: Как активный]</button>
       </div>
     </section>
 

@@ -1,35 +1,49 @@
 # -*- coding: utf-8 -*-
 """
 daemon/proxy_supervisor.py
-Background supervisor for the single daemon-owned ProxyManager:
-- Gentle background node health pinging (~1 node / 5s) with latency hysteresis
-  (HEALTH_PROBE_MAX_LATENCY_MS = 1500ms) and anti-double-hit protection:
-  evicts only persistently dead/broken nodes and smoothly switches away from degraded active nodes.
-- 4-hour periodic full subscription sync when 0 active downloads & >= 15 min idle
-  (plus low-pool resync when healthy nodes drop below MIN_HEALTHY_POOL_RESYNC).
-- Trims working set after full sync.
+3-Tier Continuous Zero-Load Supervisor for ProxyManager:
+- Tier 1 (Active Watchdog, ~15s):
+  * Auto-restarts _libbox if it crashed or dropped out.
+  * Detects Windows Sleep/Hibernate wakeups (wall-clock jump) and immediately revalidates active lanes + host IP.
+  * Monitors active SHARED (10808 / YTM) node continuously — even during active downloads!
+  * Periodically runs a lightweight deep YTM/403 check on the active 10808 node so silent 403 bans fail over in <10ms.
+  * Applies deferred background pool updates cleanly once active downloads hit 0.
+- Tier 2 (Standby Round-Robin, ~12s when idle):
+  * Gently probes standby nodes to keep backups warm and evict dead nodes (with offline-outage protection).
+- Tier 3 (Continuous Zero-Load Background Profile Refresh):
+  * Tracks persisted last_synced_ts (survives reboots!).
+  * Runs isolated low-priority --proxy-sync-worker in a background thread with zero downtime on 10808/12211.
+  * Refreshes profiles on schedule (default 45 min) OR early when healthy pool shrinks below MIN_HEALTHY_POOL_RESYNC.
 """
 
 from __future__ import annotations
 
-import time
 import logging
 import threading
-from typing import Optional, Callable
+import time
+from typing import Callable, Optional
 
-from network.proxy_manager import ProxyManager, HEALTH_PROBE_MAX_LATENCY_MS
+from network.proxy_manager import (
+    HEALTH_PROBE_MAX_LATENCY_MS,
+    LANE_DOWNLOAD,
+    LANE_SHARED,
+    ProxyManager,
+)
 
 logger = logging.getLogger("daemon.proxy_supervisor")
 
-PROXY_SYNC_INTERVAL = 4 * 3600       # 4 hours
-USER_INACTIVITY_THRESHOLD = 15 * 60  # 15 minutes
-HEALTH_PROBE_INTERVAL = 5.0          # gentle cadence (~12 probes/min) to avoid hammering free nodes
-HEALTH_OFFLINE_BACKOFF = 10.0        # pause briefly when local network appears offline
-HEALTH_FLUSH_INTERVAL = 60.0         # persist refreshed latencies at most once per minute
-CURRENT_NODE_RECHECK_EVERY = 6       # prioritize active node every N probes (~30s)
-SYNC_CHECK_INTERVAL = 30.0           # check periodic sync eligibility every 30s
-MIN_HEALTHY_POOL_RESYNC = 3          # trigger early resync if healthy pool shrinks below 3
-LOW_POOL_SYNC_COOLDOWN = 5 * 60      # avoid rapid GitHub refetch loops if subscription is empty
+PROXY_SYNC_INTERVAL = 45 * 60          # default 45 minutes (overridden per profile.refresh_interval_min)
+USER_INACTIVITY_THRESHOLD = 15 * 60    # exported for other daemon supervisors (Cookie/Ytdlp)
+HEALTH_PROBE_INTERVAL = 10.0           # gentle cadence (~6 probes/min)
+ACTIVE_SHARED_RECHECK_SEC = 20.0       # active 10808 node ping cadence (never paused by downloads!)
+ACTIVE_SHARED_DEEP_YTM_SEC = 75.0      # periodic real YTM 403 check on active 10808 node (fast failover on free IPs)
+HEALTH_OFFLINE_BACKOFF = 12.0          # pause briefly when local network appears offline
+HEALTH_FLUSH_INTERVAL = 60.0           # persist refreshed latencies at most once per minute
+CURRENT_NODE_RECHECK_EVERY = 4         # prioritize active node every N standby probes
+SYNC_CHECK_INTERVAL = 30.0             # check profile refresh schedule every 30s
+MIN_HEALTHY_POOL_RESYNC = 5            # trigger early gentle refresh if healthy pool shrinks below 5
+LOW_POOL_SYNC_COOLDOWN = 5 * 60        # avoid rapid refetch loops if subscription is temporarily broken
+SLEEP_WAKE_DRIFT_SEC = 25.0            # wall-clock vs monotonic jump indicates Windows Sleep/Resume
 
 
 class ProxySupervisor:
@@ -49,14 +63,17 @@ class ProxySupervisor:
         self.probe_interval = max(1.0, float(probe_interval))
         self.max_latency_ms = int(max_latency_ms)
 
-        self.last_sync_time: float = time.time()
         self.last_user_activity: float = time.time()
         self._last_flush_time: float = time.monotonic()
         self._last_sync_check_time: float = 0.0
-        self._last_low_pool_sync_time: float = 0.0
+        self._last_shared_check_mono: float = 0.0
+        self._last_shared_deep_mono: float = 0.0
+        self._last_low_pool_sync_by_profile: dict[str, float] = {}
+        self._last_wall_minus_mono: float = time.time() - time.monotonic()
         self._probe_index: int = 0
         self._probes_since_current: int = CURRENT_NODE_RECHECK_EVERY
         self._last_probed_tag: Optional[str] = None
+        self._bg_sync_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
@@ -73,32 +90,91 @@ class ProxySupervisor:
                 return 0
         return 0
 
-    def can_start_sync(self, force: bool = False) -> bool:
-        if self.pm.is_syncing:
-            return False
-        if self._active_downloads() > 0:
-            return False
-        if force:
-            return True
-        now = time.time()
-        if (now - self.last_sync_time) < PROXY_SYNC_INTERVAL:
-            return False
-        if (now - self.last_user_activity) < USER_INACTIVITY_THRESHOLD:
-            return False
-        return True
+    def _notify_status(self) -> None:
+        if callable(self.on_status_change):
+            try:
+                self.on_status_change()
+            except Exception:
+                pass
 
-    def _needs_low_pool_resync(self) -> bool:
+    def _find_profile_due_for_refresh(self) -> Optional[tuple[str, str]]:
+        """
+        Finds the highest-priority profile needing gentle background refresh.
+        Prioritizes profiles bound to active DOWNLOAD (12211) and SHARED (10808) lanes.
+        """
         if not self.pm.enabled or self.pm.is_syncing:
-            return False
-        if not self.pm.last_synced_at and not self.pm.nodes:
-            return False
-        if self._active_downloads() > 0:
-            return False
-        if self.pm._consecutive_global_fails > 0:
-            return False
-        if self.pm.get_healthy_node_count() >= MIN_HEALTHY_POOL_RESYNC:
-            return False
-        return (time.time() - self._last_low_pool_sync_time) >= LOW_POOL_SYNC_COOLDOWN
+            return None
+        if self.pm._consecutive_global_fails >= 3:
+            return None
+
+        now = time.time()
+        with self.pm._lock:
+            dl_pid = self.pm.active_profile_id
+            sh_pid = self.pm.get_effective_shared_profile_id()
+            # Priority order: shared 10808 -> download 12211 -> remaining profiles
+            ordered_ids: list[str] = []
+            for pid in (sh_pid, dl_pid, *self.pm.profile_order):
+                if pid in self.pm.profiles and pid not in ordered_ids:
+                    ordered_ids.append(pid)
+
+            for pid in ordered_ids:
+                prof = self.pm.profiles[pid]
+                if not prof.auto_refresh:
+                    continue
+                if prof.source_type == "custom" and not self.pm.get_custom_proxies_text(pid).strip():
+                    continue
+
+                healthy = prof.healthy_count()
+                last_ts = int(prof.last_synced_ts or 0)
+                interval_sec = max(600, int(prof.refresh_interval_min) * 60)
+
+                # 1. Low healthy pool (only if profile was synced before or had nodes)
+                if healthy < MIN_HEALTHY_POOL_RESYNC and (last_ts > 0 or prof.nodes):
+                    last_lp = self._last_low_pool_sync_by_profile.get(pid, 0.0)
+                    if (now - last_lp) >= LOW_POOL_SYNC_COOLDOWN:
+                        return pid, "мало живых нод"
+
+                # 2. Scheduled continuous background refresh (survives reboots via persisted last_synced_ts!)
+                if last_ts > 0 and (now - last_ts) >= interval_sec:
+                    return pid, "плановое фоновое"
+
+                # 3. Initial auto-seed for an empty URL profile that has never synced yet (only for active/shared)
+                if last_ts == 0 and not prof.nodes and pid in (dl_pid, sh_pid) and prof.source_type == "url":
+                    last_lp = self._last_low_pool_sync_by_profile.get(pid, 0.0)
+                    if (now - last_lp) >= LOW_POOL_SYNC_COOLDOWN:
+                        return pid, "первичное наполнение"
+
+        return None
+
+    def _spawn_background_refresh(self, profile_id: str, reason: str) -> None:
+        if self._bg_sync_thread is not None and self._bg_sync_thread.is_alive():
+            return
+        self._last_low_pool_sync_by_profile[profile_id] = time.time()
+
+        def _worker() -> None:
+            try:
+                logger.info("Тихое фоновое обновление профиля %s (%s)...", profile_id, reason)
+                defer = self._active_downloads() > 0
+                res = self.pm.sync_nodes(
+                    profile_id=profile_id,
+                    mode="background",
+                    defer_live_reload=defer,
+                )
+                logger.info("Фоновое обновление профиля %s завершено: %s", profile_id, {
+                    k: res.get(k) for k in ("success", "skipped", "working", "filtered_out", "elapsed_ms", "error")
+                })
+                self._notify_status()
+                if callable(self.on_after_work):
+                    try:
+                        self.on_after_work()
+                    except Exception:
+                        pass
+            except Exception as e:
+                logger.debug("Ошибка фонового обновления профиля %s: %s", profile_id, e)
+
+        t = threading.Thread(target=_worker, name=f"ProxyBgRefresh-{profile_id}", daemon=True)
+        self._bg_sync_thread = t
+        t.start()
 
     def _pick_next_probe_tag(self) -> Optional[str]:
         tags = self.pm.get_node_tags_snapshot()
@@ -125,49 +201,78 @@ class ProxySupervisor:
         return chosen
 
     def probe_once(self) -> Optional[dict]:
-        """Runs a single background health probe against the next node in round-robin order."""
-        if not self.pm.enabled or self.pm.is_syncing or not self.pm.is_running:
+        """Runs a single gentle health probe against the next node in round-robin order."""
+        if not self.pm.enabled or not self.pm.is_running:
             return None
         tag = self._pick_next_probe_tag()
         if not tag:
             return None
         res = self.pm.probe_node_health(tag, max_latency_ms=self.max_latency_ms)
-        if res.get("switched_to") or res.get("evicted"):
+        if res.get("switched_to") or res.get("shared_switched_to") or res.get("evicted"):
             logger.info(
-                "Фоновый пинг %s: healthy=%s yt=%s ytm=%s ytm_blocked=%s evicted=%s switched=%s",
+                "Фоновый пинг %s: healthy=%s yt=%s ytm=%s evicted=%s dl_sw=%s sh_sw=%s",
                 tag,
                 res.get("healthy"),
                 res.get("yt"),
                 res.get("ytm"),
-                res.get("ytm_blocked"),
                 res.get("evicted"),
                 res.get("switched_to"),
+                res.get("shared_switched_to"),
             )
             if res.get("switched_to"):
-                # Verify the newly switched active node promptly on the next probe cycle
                 self._probes_since_current = CURRENT_NODE_RECHECK_EVERY
-            if callable(self.on_status_change):
-                try:
-                    self.on_status_change()
-                except Exception:
-                    pass
+            self._notify_status()
         now_mono = time.monotonic()
         if (now_mono - self._last_flush_time) >= HEALTH_FLUSH_INTERVAL:
             self._last_flush_time = now_mono
             self.pm.flush_health_changes()
         return res
 
+    def _probe_active_shared_watchdog(self, now_mono: float, force_deep: bool = False) -> Optional[dict]:
+        """Tier-1 watchdog exclusively for port 10808 (SHARED / YouTube Music) — runs even during downloads."""
+        if not (self.pm.enabled and self.pm.is_running and self.pm.shared_port_enabled):
+            return None
+        sh_prof = self.pm.get_shared_profile()
+        sh_node = self.pm.get_current_node(lane=LANE_SHARED)
+        if not sh_node:
+            return None
+        do_deep = force_deep or ((now_mono - self._last_shared_deep_mono) >= ACTIVE_SHARED_DEEP_YTM_SEC)
+        if do_deep:
+            self._last_shared_deep_mono = now_mono
+        res = self.pm.probe_node_health(
+            sh_node.tag,
+            max_latency_ms=self.max_latency_ms,
+            profile_id=sh_prof.id,
+            check_deep_ytm=do_deep,
+        )
+        if res.get("shared_switched_to") or res.get("evicted"):
+            logger.info(
+                "Watchdog 10808 (%s): healthy=%s ytm_deep=%s switched=%s",
+                sh_node.tag,
+                res.get("healthy"),
+                res.get("ytm_deep_ok"),
+                res.get("shared_switched_to"),
+            )
+            self._notify_status()
+        return res
+
     def start(self) -> None:
-        if self.pm.enabled and self.pm.nodes and not self.pm.is_running:
+        if self.pm.enabled and self.pm.has_any_nodes() and not self.pm.is_running:
             self.pm.start(worker_count=0)
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._last_wall_minus_mono = time.time() - time.monotonic()
         self._thread = threading.Thread(target=self._run_loop, name="ProxySupervisorThread", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        try:
+            if self.pm.is_syncing and self.pm.sync_mode == "background":
+                self.pm.cancel_sync()
+        except Exception:
+            pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         try:
@@ -177,47 +282,71 @@ class ProxySupervisor:
         if self.pm.is_running:
             self.pm.stop()
 
+    def _step(self) -> float:
+        """Executes one supervisor tick (Tier 1 watchdog, sleep/wake check, Tier 3 bg refresh, Tier 2 standby probe)."""
+        tick_start = time.monotonic()
+        wait_sec = self.probe_interval
+        try:
+            # 0. Windows Sleep/Hibernate wakeup detection
+            cur_offset = time.time() - tick_start
+            if abs(cur_offset - self._last_wall_minus_mono) >= SLEEP_WAKE_DRIFT_SEC:
+                logger.info("Обнаружен выход системы из сна — ревалидация прокси и IP хоста...")
+                self.pm.invalidate_host_cache()
+                self._last_shared_check_mono = 0.0
+                self._probes_since_current = CURRENT_NODE_RECHECK_EVERY
+            self._last_wall_minus_mono = cur_offset
+
+            # 1. Auto-heal crashed/stopped _libbox & apply deferred background reload when downloads finish
+            if self.pm.enabled and self.pm.has_any_nodes():
+                if not self.pm.is_running:
+                    logger.info("Автоподъём _libbox (sing-box был остановлен)...")
+                    if self.pm.start(worker_count=0):
+                        self._notify_status()
+                elif self.pm.has_pending_reload() and self._active_downloads() == 0:
+                    logger.info("Применение фонового обновления пула прокси...")
+                    if self.pm.apply_pending_reload_if_ready():
+                        self._notify_status()
+
+            # 2. Tier 1: Dedicated Watchdog for port 10808 (runs even while downloading!)
+            if (
+                self.pm.enabled
+                and self.pm.is_running
+                and self.pm.shared_port_enabled
+                and (tick_start - self._last_shared_check_mono) >= ACTIVE_SHARED_RECHECK_SEC
+            ):
+                self._last_shared_check_mono = tick_start
+                sh_res = self._probe_active_shared_watchdog(tick_start)
+                if sh_res and sh_res.get("offline_suspected"):
+                    wait_sec = HEALTH_OFFLINE_BACKOFF
+
+            # 3. Tier 3: Continuous zero-load background profile refresh (isolated worker, non-blocking)
+            if (tick_start - self._last_sync_check_time) >= SYNC_CHECK_INTERVAL:
+                self._last_sync_check_time = tick_start
+                due = self._find_profile_due_for_refresh()
+                if due is not None:
+                    pid, reason = due
+                    self._spawn_background_refresh(pid, reason)
+
+            # 4. Tier 2: Gentle standby pool round-robin health check (paused only while downloading)
+            if (
+                self.pm.enabled
+                and self.pm.is_running
+                and self._active_downloads() == 0
+            ):
+                probe_res = self.probe_once()
+                if probe_res and probe_res.get("offline_suspected"):
+                    wait_sec = HEALTH_OFFLINE_BACKOFF
+                else:
+                    elapsed = time.monotonic() - tick_start
+                    wait_sec = max(0.5, self.probe_interval - elapsed)
+            else:
+                wait_sec = 5.0
+        except Exception as e:
+            logger.debug("Ошибка цикла ProxySupervisor: %s", e)
+            wait_sec = 3.0
+        return wait_sec
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
-            tick_start = time.monotonic()
-            wait_sec = self.probe_interval
-            try:
-                # 1. Periodic full subscription sync (every 30s check) or low-pool recovery
-                if (tick_start - self._last_sync_check_time) >= SYNC_CHECK_INTERVAL:
-                    self._last_sync_check_time = tick_start
-                    low_pool = self._needs_low_pool_resync()
-                    if self.can_start_sync() or low_pool:
-                        reason = "мало живых нод" if low_pool else "плановая"
-                        logger.info("Фоновая синхронизация прокси (%s)...", reason)
-                        if low_pool:
-                            self._last_low_pool_sync_time = time.time()
-                        res = self.pm.sync_nodes()
-                        self.last_sync_time = time.time()
-                        self._probe_index = 0
-                        self._probes_since_current = CURRENT_NODE_RECHECK_EVERY
-                        self._last_probed_tag = None
-                        if callable(self.on_status_change):
-                            self.on_status_change()
-                        if callable(self.on_after_work):
-                            self.on_after_work()
-                        logger.info("Фоновая синхронизация прокси завершена: %s", res)
-
-                # 2. Gentle background health check (paused while downloading)
-                if (
-                    self.pm.enabled
-                    and self.pm.is_running
-                    and not self.pm.is_syncing
-                    and self._active_downloads() == 0
-                ):
-                    probe_res = self.probe_once()
-                    if probe_res and probe_res.get("offline_suspected"):
-                        wait_sec = HEALTH_OFFLINE_BACKOFF
-                    else:
-                        elapsed = time.monotonic() - tick_start
-                        wait_sec = max(0.2, self.probe_interval - elapsed)
-                else:
-                    wait_sec = 5.0
-            except Exception as e:
-                logger.debug("Ошибка цикла ProxySupervisor: %s", e)
-                wait_sec = 3.0
+            wait_sec = self._step()
             self._stop_event.wait(wait_sec)

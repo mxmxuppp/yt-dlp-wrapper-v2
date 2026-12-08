@@ -601,3 +601,104 @@ class TestAudioCodecAndSubtitlesFix:
             assert in_process_get_audio_codec(out_mp4) == "mp3"
         finally:
             shutdown_persistent_worker()
+
+
+class TestProxyIntegrationV3:
+    def test_zero_downtime_sync_does_not_block_scrape(self, monkeypatch):
+        from scraper.models import StreamFormat
+
+        class LiveSyncingProxy:
+            is_syncing = True
+            is_running = True
+            http_proxy_url = "http://127.0.0.1:12211"
+            current_country = "NL"
+            current_node_tag = "NL-1"
+
+            def is_direct_allowed(self, svc):
+                return False
+
+            def ensure_running(self):
+                return True
+
+        pipe = ScraperPipeline(proxy_manager=LiveSyncingProxy(), cache=MetadataCache())
+        monkeypatch.setattr(
+            pipe.youtube_scraper,
+            "scrape",
+            lambda *a, **kw: MediaMetadata(
+                id="zd123456789",
+                title="Zero Downtime",
+                formats=[
+                    StreamFormat(format_id="137", url="https://ex/137", height=1080, has_video=True, has_audio=False),
+                    StreamFormat(format_id="251", url="https://ex/251", has_video=False, has_audio=True),
+                ],
+            ),
+        )
+        try:
+            res = pipe.scrape("https://www.youtube.com/watch?v=zd123456789", use_cache=False)
+        finally:
+            pipe.close()
+        assert res.success is True
+        assert res.data and res.data.title == "Zero Downtime"
+
+    def test_downloader_403_escalation_rotates_proxy_and_reports_feedback(self, tmp_path, monkeypatch):
+        from downloader.manager import Downloader
+        from downloader.engine import YtdlpDownloadEngine
+
+        class FakeProxy:
+            enabled = True
+            is_syncing = True
+            is_running = True
+            http_proxy_url = "http://127.0.0.1:12211"
+            current_node_tag = "Node-1"
+
+            def __init__(self):
+                self.rotations = []
+                self.feedback = []
+
+            def is_direct_allowed(self, svc):
+                return False
+
+            def ensure_running(self):
+                return True
+
+            def switch_to_node(self, tag):
+                self.current_node_tag = tag
+                return True
+
+            def rotate_same_location_or_next(self, exclude_tags=None):
+                self.rotations.append(set(exclude_tags or set()))
+                self.current_node_tag = f"Node-{len(self.rotations) + 1}"
+                return self.current_node_tag, "NL"
+
+            def report_download_feedback(self, node_tag=None, speed_kbps=None, ok=True, error_kind=""):
+                self.feedback.append((node_tag, speed_kbps, ok, error_kind))
+
+        px = FakeProxy()
+        dl = Downloader(
+            config={"last_directory": str(tmp_path), "default_video_format": "mp4", "embed_thumbnail": False, "embed_metadata": False},
+            proxy_provider=px,
+        )
+        monkeypatch.setattr("downloader.manager.prewarm_ffmpeg_worker", lambda: None)
+
+        attempts = []
+
+        def fake_execute(url, ydl_opts, **kw):
+            attempts.append((px.current_node_tag, list(ydl_opts.get("extractor_args", {}).get("youtube", {}).get("player_client", []))))
+            if px.current_node_tag == "Node-1":
+                raise RuntimeError("HTTP Error 403: Forbidden")
+            # Produce a >64KB file on Node-2 so speed feedback is reported
+            out_dir = Path(ydl_opts["paths"]["home"])
+            (out_dir / "video.mp4").write_bytes(b"\x00" * (128 * 1024))
+            return {"id": "abc12345678", "title": "OK", "duration": 10}, []
+
+        from pathlib import Path
+        monkeypatch.setattr(YtdlpDownloadEngine, "execute", staticmethod(fake_execute))
+
+        res = dl.download("https://www.youtube.com/watch?v=abc12345678", output_dir=str(tmp_path))
+        assert res.success is True
+        # Must try at most 2 attempts on Node-1 (initial + 1 client fallback), then rotate to Node-2!
+        assert [a[0] for a in attempts] == ["Node-1", "Node-1", "Node-2"]
+        assert len(px.rotations) == 1 and "Node-1" in px.rotations[0]
+        # Negative 403 feedback recorded for Node-1, positive speed feedback recorded for Node-2
+        assert any(tag == "Node-1" and ok is False and "403" in ek for tag, _, ok, ek in px.feedback)
+        assert any(tag == "Node-2" and ok is True and (sp or 0) > 0 for tag, sp, ok, _ in px.feedback)

@@ -146,6 +146,31 @@ class TestAppDaemonAndRemoteAdapters:
             load_res = client.call("PROXY_GET_CUSTOM")
             assert load_res and load_res["text"] == "vless://x@1.2.3.4:443#A"
 
+            # Proxy node selection filters RPCs (get, set, validation, reset)
+            flt_get = client.call("PROXY_GET_FILTERS")
+            assert flt_get and flt_get["status"] == "ok"
+            assert flt_get["filters"]["check_yt_ping"] is True
+            assert flt_get["filters"]["check_ytm_next"] is False
+
+            flt_bad = client.call("PROXY_SET_FILTERS", filters={"check_yt_ping": False, "check_ytm_ping": False})
+            assert flt_bad and flt_bad["ok"] is False
+
+            flt_set = client.call(
+                "PROXY_SET_FILTERS",
+                filters={"check_ytm_next": True, "check_ytm_song": True, "check_ytm_videoplayback": True, "max_latency_ms": 1000},
+            )
+            assert flt_set and flt_set["ok"] is True
+            assert flt_set["filters"]["check_ytm_next"] is True
+            assert flt_set["filters"]["check_ytm_song"] is True
+            assert flt_set["filters"]["check_ytm_videoplayback"] is True
+            assert flt_set["filters"]["max_latency_ms"] == 1000
+            assert flt_set["data"]["filters"]["check_ytm_next"] is True
+
+            flt_reset = client.call("PROXY_RESET_FILTERS")
+            assert flt_reset and flt_reset["ok"] is True
+            assert flt_reset["filters"]["check_ytm_next"] is False
+            assert flt_reset["filters"]["max_latency_ms"] == 1500
+
             # Systemwide shared port RPCs (validation + persistence without starting sing-box)
             bad_port = client.call("PROXY_SET_SHARED_PORT", port=80)
             assert bad_port and bad_port["ok"] is False
@@ -195,6 +220,42 @@ class TestAppDaemonAndRemoteAdapters:
                 tmp_cookie_path = p
                 assert os.path.isfile(p)
             assert tmp_cookie_path and not os.path.exists(tmp_cookie_path)
+
+            # Passive status commands must NOT bump proxy_supervisor.last_user_activity
+            old_ts = time.time() - 999.0
+            daemon.proxy_supervisor.last_user_activity = old_ts
+            assert client.ping() is True
+            assert client.call("PROXY_GET_STATE")["status"] == "ok"
+            assert daemon.proxy_supervisor.last_user_activity == old_ts
+
+            # Multi-Profile & Dual-Lane IPC roundtrip
+            cr = client.call("PROXY_CREATE_PROFILE", name="YTM Profile", source_type="url", subscription_url="https://example.com/s", preset="ytm403")
+            assert cr and cr["ok"] is True and cr["profile_id"]
+            pid2 = cr["profile_id"]
+
+            lp = client.call("PROXY_LIST_PROFILES")
+            assert lp and len(lp["profiles"]) == 2
+
+            upd = client.call("PROXY_UPDATE_PROFILE", profile_id=pid2, name="YTM Renamed", refresh_interval_min=60)
+            assert upd and upd["ok"] is True
+            assert any(p["id"] == pid2 and p["name"] == "YTM Renamed" and p["refresh_interval_min"] == 60 for p in upd["data"]["profiles"])
+
+            sh_pin = client.call("PROXY_SET_SHARED_PROFILE", profile_id=pid2)
+            assert sh_pin and sh_pin["ok"] is True
+            assert sh_pin["data"]["shared_profile_id"] == pid2
+
+            preset_r = client.call("PROXY_APPLY_FILTER_PRESET", preset="ytm403")
+            assert preset_r and preset_r["ok"] is True
+            assert preset_r["filters"]["check_ytm_next"] is True
+            assert preset_r["filters"]["check_ytm_song"] is False
+
+            fb_r = client.call("PROXY_DOWNLOAD_FEEDBACK", node_tag="NL-Test-1", speed_kbps=14500, ok=True)
+            assert fb_r and fb_r["status"] == "ok"
+            assert daemon.proxy_manager.get_node("NL-Test-1").speed_kbps == 14500
+
+            del_r = client.call("PROXY_DELETE_PROFILE", profile_id=pid2)
+            assert del_r and del_r["ok"] is True
+            assert del_r["data"]["shared_profile_id"] == ""
         finally:
             daemon.pipe_server.stop()
             daemon._is_running = False

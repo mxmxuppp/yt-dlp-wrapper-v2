@@ -198,7 +198,7 @@ def report_fatal_error(exc: BaseException, args: list[str], *, show_dialog: bool
     except Exception:
         pass
 
-    is_bg = "--daemon" in args or "--autostart" in args or "--ffmpeg-worker" in args
+    is_bg = "--daemon" in args or "--autostart" in args or "--ffmpeg-worker" in args or "--proxy-sync-worker" in args
     if show_dialog and not is_bg and sys.platform == "win32":
         hint = ""
         low = tb_text.lower()

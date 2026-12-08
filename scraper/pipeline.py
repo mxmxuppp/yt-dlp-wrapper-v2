@@ -13,7 +13,7 @@ import time
 import queue
 import logging
 import threading
-from typing import Optional, Dict, Any, List, Tuple, Callable
+from typing import Optional, Dict, Any, List, Set, Tuple, Callable
 
 from core.config import is_direct_allowed_for_service
 from .models import MediaMetadata, ScrapeResult, Platform
@@ -223,7 +223,11 @@ class ScraperPipeline:
         if cancel_event and cancel_event.is_set():
             return ScrapeResult(success=False, error="Скрапинг отменен", error_code="CANCELLED", attempts=0, elapsed_ms=0)
 
-        if self.proxy_manager and getattr(self.proxy_manager, "is_syncing", False) is True:
+        if (
+            self.proxy_manager
+            and getattr(self.proxy_manager, "is_syncing", False) is True
+            and not getattr(self.proxy_manager, "is_running", False)
+        ):
             return ScrapeResult(success=False, error="Выполняется обновление пула прокси...", error_code="PROXY_SYNCING")
 
         if use_cache and self.cache is not None:
@@ -435,6 +439,11 @@ class ScraperPipeline:
             )
 
         # Phase 3: Safe-Hop proxy rotation retries (also runs if initial race only got 360p SABR fallback)
+        tried_tags: Set[str] = set()
+        init_tag = self._get_current_node_tag()
+        if init_tag:
+            tried_tags.add(init_tag)
+
         for retry_idx in range(max(1, self.max_retries)):
             if cancel_event and cancel_event.is_set():
                 return ScrapeResult(success=False, error="Скрапинг отменен", error_code="CANCELLED", attempts=completed_tasks, elapsed_ms=round((time.time() - t0) * 1000))
@@ -442,8 +451,11 @@ class ScraperPipeline:
                 any_timeout = True
                 break
 
-            safe_c = self._rotate_safe_proxy() or self._rotate_proxy()
+            safe_c = self._rotate_safe_proxy(exclude_tags=tried_tags) or self._rotate_proxy(exclude_tags=tried_tags)
             completed_tasks += 1
+            rotated_tag = self._get_current_node_tag()
+            if rotated_tag:
+                tried_tags.add(rotated_tag)
             rescue_px = self._ensure_proxy_running()
             if not rescue_px:
                 break
@@ -678,17 +690,27 @@ class ScraperPipeline:
         except Exception:
             return None
 
-    def _rotate_proxy(self) -> Optional[str]:
+    def _rotate_proxy(self, exclude_tags: Optional[Set[str]] = None) -> Optional[str]:
         if self.proxy_manager and hasattr(self.proxy_manager, "rotate_next"):
             try:
+                if exclude_tags:
+                    try:
+                        return self.proxy_manager.rotate_next(exclude_tags=exclude_tags)
+                    except TypeError:
+                        pass
                 return self.proxy_manager.rotate_next()
             except Exception:
                 return None
         return None
 
-    def _rotate_safe_proxy(self) -> Optional[str]:
+    def _rotate_safe_proxy(self, exclude_tags: Optional[Set[str]] = None) -> Optional[str]:
         if self.proxy_manager and hasattr(self.proxy_manager, "rotate_safe_region"):
             try:
+                if exclude_tags:
+                    try:
+                        return self.proxy_manager.rotate_safe_region(exclude_tags=exclude_tags)
+                    except TypeError:
+                        pass
                 return self.proxy_manager.rotate_safe_region()
             except Exception:
                 return None
