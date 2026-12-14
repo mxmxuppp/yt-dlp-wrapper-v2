@@ -9,11 +9,14 @@ Single reusable Downloader instance for YouTube & YouTube Music.
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 import threading
 from pathlib import Path
-from typing import Optional, Dict, Any, Callable, List, Set
+from typing import Optional, Dict, Any, Callable, List, Set, Sequence, Tuple
+
+logger = logging.getLogger("downloader.manager")
 
 from core.config import load_app_config, get_video_audio_codec, is_direct_allowed_for_service, normalize_mp3_quality
 from core.options import build_ydl_options, find_ffmpeg_binary
@@ -29,6 +32,11 @@ from .models import (
 from .storage import prepare_staging_area, safe_move, cleanup_staging_dir
 from .engine import YtdlpDownloadEngine, DownloaderLogger
 from .ffmpeg_worker import prewarm_ffmpeg_worker, prewarm_ffmpeg_pool, shutdown_persistent_worker
+from .media_cutter import (
+    compute_kept_intervals,
+    cut_and_trim_media_file,
+    has_effective_trim_or_cut,
+)
 from .progress_tracker import ProgressTracker
 
 
@@ -82,6 +90,9 @@ class Downloader:
         available_sub_langs: Optional[List[str]] = None,
         metadata: Optional[Any] = None,
         config_override: Optional[Dict[str, Any]] = None,
+        trim_start: Optional[float] = None,
+        trim_end: Optional[float] = None,
+        cut_segments: Optional[Sequence[Tuple[float, float]]] = None,
     ) -> DownloadResult:
         t0 = time.time()
         # Pre-warm isolated FFmpeg worker in parallel with network download
@@ -117,10 +128,23 @@ class Downloader:
         task_id = uuid.uuid4().hex[:10]
 
         estimated_size = None
+        meta_duration: Optional[float] = None
         if isinstance(metadata, dict):
             estimated_size = metadata.get("filesize") or metadata.get("filesize_approx")
+            if metadata.get("duration"):
+                meta_duration = float(metadata.get("duration") or 0)
         elif metadata is not None:
             estimated_size = getattr(metadata, "filesize", None) or getattr(metadata, "filesize_approx", None)
+            if getattr(metadata, "duration", None):
+                meta_duration = float(getattr(metadata, "duration") or 0)
+
+        needs_cut = has_effective_trim_or_cut(meta_duration, trim_start, trim_end, cut_segments)
+        if needs_cut and (meta_duration or trim_end is not None):
+            try:
+                compute_kept_intervals(meta_duration, trim_start, trim_end, cut_segments)
+            except ValueError as e:
+                tracker.emit(DownloadProgress(status=DownloadStatus.ERROR, step_description=str(e)))
+                return DownloadResult(success=False, error_message=str(e), elapsed_seconds=0.0)
 
         staging_info: Optional[StorageInfo] = None
         try:
@@ -158,7 +182,7 @@ class Downloader:
             conc_frags = int(cfg.get("concurrent_fragments", 5))
             chunk_mb = int(cfg.get("http_chunk_size_mb", 10))
             target_audio_fmt = (audio_format or cfg.get("default_audio_format") or "opus").lower()
-            if audio_only and target_audio_fmt == "mp3":
+            if (audio_only and target_audio_fmt == "mp3") or (not audio_only and v_audio_codec == "mp3"):
                 prewarm_ffmpeg_pool()
 
             # Direct policy strictly for YouTube / YouTube Music
@@ -222,6 +246,7 @@ class Downloader:
                 extra_opts={
                     **({"strip_ytm_topic": True} if service_name == "youtube_music" else {}),
                     "progress_tracker": tracker,
+                    "defer_faststart": needs_cut,
                 },
                 cancel_event=c_event,
             )
@@ -245,6 +270,7 @@ class Downloader:
             if (
                 audio_only
                 and not download_subs
+                and not needs_cut
                 and pre_extracted_dict is not None
                 and target_audio_fmt in ("mp3", "opus")
             ):
@@ -390,9 +416,16 @@ class Downloader:
                     if any(k in err_msg for k in ("postprocessing:", "ffmpeg worker")):
                         break
 
+                    first_line = str(err).splitlines()[0] if str(err) else type(err).__name__
+                    logger.warning("Повтор загрузки [%d/%d]: %s", attempt, max_attempts, first_line[:240])
+                    ui_err = (
+                        "Сбой HTTP-загрузчика yt-dlp (смена прокси)"
+                        if "cannot access local variable" in err_msg
+                        else first_line[:60]
+                    )
                     tracker.emit(DownloadProgress(
                         status=DownloadStatus.DOWNLOADING,
-                        step_description=f"Повтор [{attempt}/{max_attempts}]: {str(err).splitlines()[0][:60]}",
+                        step_description=f"Повтор [{attempt}/{max_attempts}]: {ui_err}",
                     ))
 
                     if fallback_proxy and current_opts.get("proxy") is None:
@@ -485,10 +518,30 @@ class Downloader:
             if last_err:
                 raise last_err
 
-            tracker.emit(DownloadProgress(status=DownloadStatus.FINALIZING, percentage=98.5, step_description="Перенос файлов"))
             produced = self._find_final_media_files(staging_dir)
             if not produced:
                 raise DownloaderException("Итоговый медиафайл не найден после обработки FFmpeg")
+
+            eff_duration = meta_duration or (float(info.get("duration") or 0) or None)
+            if has_effective_trim_or_cut(eff_duration, trim_start, trim_end, cut_segments):
+                cut_label = (
+                    "Обрезка отрезка и вырезка SponsorBlock"
+                    if cut_segments
+                    else "Обрезка медиафайла по таймкодам"
+                )
+                tracker.emit(DownloadProgress(status=DownloadStatus.PROCESSING, percentage=96.5, step_description=cut_label))
+                for mf in produced:
+                    cut_and_trim_media_file(
+                        input_path=mf,
+                        trim_start=trim_start,
+                        trim_end=trim_end,
+                        cut_segments=cut_segments,
+                        duration=eff_duration,
+                        staging_dir=staging_dir,
+                        cancel_event=c_event,
+                    )
+
+            tracker.emit(DownloadProgress(status=DownloadStatus.FINALIZING, percentage=98.5, step_description="Перенос файлов"))
 
             moved_files = []
             for mf in produced:

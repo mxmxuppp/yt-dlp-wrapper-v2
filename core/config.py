@@ -8,8 +8,11 @@ Zero config.json files on disk. YouTube & YouTube Music only.
 
 from __future__ import annotations
 
+import os
+import re
 import threading
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.registry_store import RegistryStore, get_registry_store
 
@@ -218,6 +221,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # 3. Working directory & last output
     "last_directory": "",
     "last_downloaded_file": "",
+    "quick_folders": [],
 
     # 4. Proxy settings (synced with \Proxy)
     "proxy_enabled": True,
@@ -262,6 +266,7 @@ _SETTINGS_SCHEMA = {
     "http_chunk_size_mb": ("Settings", "HttpChunkSizeMb", "int"),
     "last_directory": ("Settings", "LastDirectory", "str"),
     "last_downloaded_file": ("Settings", "LastDownloadedFile", "str"),
+    "quick_folders": ("Settings", "QuickFolders", "json"),
     "context_menu_enabled": ("Settings", "ContextMenuEnabled", "bool"),
     "autostart_enabled": ("Settings", "AutostartEnabled", "bool"),
     "ytdlp_auto_update": ("Settings", "YtdlpAutoUpdate", "bool"),
@@ -382,6 +387,118 @@ def set_direct_allowed_for_service(
     return config
 
 
+_WIN_INVALID_PART_CHARS_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+MAX_QUICK_FOLDERS: int = 12
+
+
+def format_quick_folder_name(path_str: str) -> str:
+    """
+    Returns display label for a quick folder pill:
+    - Extracts folder leaf name (or drive like 'C:' for root paths).
+    - If longer than 14 characters, truncates middle: first 6 + '...' + last 6.
+      Example: 'ultralongfolderdownloads' -> 'ultral...nloads'.
+    """
+    raw = str(path_str or "").strip().rstrip("\\/")
+    if not raw:
+        return "folder"
+    p = Path(raw)
+    name = p.name.strip()
+    if not name:
+        # Drive root such as 'C:' or 'D:'
+        name = (p.drive or raw).rstrip("\\/")
+    if len(name) > 14:
+        return f"{name[:6]}...{name[-6:]}"
+    return name
+
+
+def validate_quick_folder_path(raw_path: str) -> Tuple[bool, Optional[Path], str]:
+    """
+    Strictly validates a user-entered directory path for Quick Folders on Windows.
+    Returns (ok, resolved_path, error_message).
+    """
+    if raw_path is None:
+        return False, None, "Путь не указан"
+    cleaned = str(raw_path).strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return False, None, "Введите путь к папке"
+    if len(cleaned) > 248:
+        return False, None, "Слишком длинный путь (макс. 248 символов)"
+    if any(ord(ch) < 32 for ch in cleaned):
+        return False, None, "Путь содержит недопустимые управляющие символы"
+
+    # Reject raw network UNC shares or broken forward-only relative paths
+    if cleaned.startswith(("\\\\", "//")):
+        return False, None, "Сетевые UNC-пути не поддерживаются"
+
+    expanded = os.path.expandvars(os.path.expanduser(cleaned)).strip()
+    # Reject unexpanded %VAR% tokens that failed to resolve
+    if "%" in expanded and re.search(r"%[^%]+%", expanded):
+        return False, None, "Неизвестная переменная окружения в пути"
+
+    norm_str = expanded.replace("/", "\\")
+    if not re.match(r"^[A-Za-z]:(?:\\|$)", norm_str):
+        return False, None, "Укажите полный путь с буквой диска (например, C:\\Users\\...)"
+
+    drive = norm_str[:2].upper()
+    rest = norm_str[2:].lstrip("\\")
+    parts = [seg for seg in rest.split("\\") if seg]
+    for seg in parts:
+        if seg in (".", ".."):
+            return False, None, "Путь не должен содержать '.' или '..'"
+        if _WIN_INVALID_PART_CHARS_RE.search(seg):
+            return False, None, f"Недопустимые символы в имени папки: {seg}"
+        if seg.endswith((" ", ".")):
+            return False, None, f"Имя папки не может оканчиваться точкой или пробелом: {seg}"
+        stem = seg.split(".", 1)[0].upper()
+        if stem in _WIN_RESERVED_NAMES:
+            return False, None, f"Зарезервированное системное имя Windows: {seg}"
+
+    drive_root = Path(f"{drive}\\")
+    if os.name == "nt" and not drive_root.exists():
+        return False, None, f"Диск {drive}\\ не найден"
+
+    target = drive_root.joinpath(*parts) if parts else drive_root
+    try:
+        resolved = target.resolve(strict=False)
+    except Exception as e:
+        return False, None, f"Некорректный путь: {e}"
+
+    if resolved.exists() and not resolved.is_dir():
+        return False, None, "Указанный путь ведёт к файлу, а не к папке"
+
+    return True, resolved, ""
+
+
+def normalize_quick_folders(raw: Any) -> List[str]:
+    """Deduplicates and sanitizes quick folder paths from Registry."""
+    if not isinstance(raw, list):
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        ok, resolved, _ = validate_quick_folder_path(item)
+        if not ok or resolved is None:
+            continue
+        s = str(resolved)
+        key = s.lower() if os.name == "nt" else s
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+        if len(out) >= MAX_QUICK_FOLDERS:
+            break
+    return out
+
+
 def load_app_config(store: Optional[RegistryStore] = None) -> Dict[str, Any]:
     """Loads full configuration from Windows Registry merged over DEFAULT_CONFIG."""
     reg = store or get_registry_store()
@@ -391,6 +508,7 @@ def load_app_config(store: Optional[RegistryStore] = None) -> Dict[str, Any]:
         cfg["direct_services"] = dict(DEFAULT_CONFIG["direct_services"])
         cfg["proxy_filters"] = dict(DEFAULT_PROXY_FILTERS)
         cfg["sub_langs"] = list(DEFAULT_CONFIG["sub_langs"])
+        cfg["quick_folders"] = []
 
         for key, (section, reg_name, kind) in _SETTINGS_SCHEMA.items():
             if not reg.has_value(section, reg_name):
@@ -418,11 +536,15 @@ def load_app_config(store: Optional[RegistryStore] = None) -> Dict[str, Any]:
                     langs = [str(x).strip().lower() for x in val if str(x).strip()]
                     if langs:
                         cfg[key] = langs
+                elif key == "quick_folders":
+                    cfg[key] = normalize_quick_folders(val)
 
         if cfg.get("proxy_source_type") not in ("url", "custom"):
             cfg["proxy_source_type"] = "url"
         if not cfg.get("proxy_subscription_url"):
             cfg["proxy_subscription_url"] = DEFAULT_SUBSCRIPTION_URL
+        if str(cfg.get("default_audio_format") or "").lower().strip(".") == "aac":
+            cfg["default_audio_format"] = "m4a"
         cfg["auto_close_after_download"] = normalize_auto_close_value(cfg.get("auto_close_after_download"))
 
         return cfg
@@ -443,6 +565,8 @@ def save_app_config(updates: Dict[str, Any], store: Optional[RegistryStore] = No
             elif kind == "str":
                 if key == "auto_close_after_download":
                     val = normalize_auto_close_value(val)
+                elif key == "default_audio_format" and str(val or "").lower().strip(".") == "aac":
+                    val = "m4a"
                 reg.set_str(section, reg_name, "" if val is None else str(val))
             elif kind == "json":
                 if key == "direct_services" and isinstance(val, dict):
@@ -457,6 +581,8 @@ def save_app_config(updates: Dict[str, Any], store: Optional[RegistryStore] = No
                     reg.set_json(section, reg_name, merged)
                 elif key == "proxy_filters" and isinstance(val, dict):
                     reg.set_json(section, reg_name, normalize_proxy_filters(val))
+                elif key == "quick_folders":
+                    reg.set_json(section, reg_name, normalize_quick_folders(val))
                 else:
                     reg.set_json(section, reg_name, val)
         return True

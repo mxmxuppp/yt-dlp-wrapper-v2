@@ -425,3 +425,110 @@ class TestWin32FileClipboard:
             finally:
                 kernel32.GlobalUnlock(h_fnw)
             assert fnw_val == expected
+
+
+class TestWin32DaemonTrayRecovery:
+    def test_taskbar_created_readds_tray_icon(self, monkeypatch):
+        import daemon.win32_tray as tray_mod
+
+        calls = []
+
+        def fake_notify(msg_flag, nid_ptr):
+            calls.append(msg_flag)
+            return True
+
+        monkeypatch.setattr(tray_mod.shell32, "Shell_NotifyIconW", fake_notify)
+        monkeypatch.setattr(tray_mod.user32, "AddClipboardFormatListener", lambda hwnd: True)
+        monkeypatch.setattr(tray_mod.user32, "SetTimer", lambda *a: 1)
+        monkeypatch.setattr(tray_mod.user32, "FindWindowW", lambda cls, title: 9001)
+
+        tray = tray_mod.Win32DaemonTray()
+        tray._wm_taskbar_created = 0xC123
+        tray._hicon = 1234
+        tray._hwnd = 5678
+        tray._clipboard_registered = False
+
+        rc = tray._wndproc(5678, 0xC123, 0, 0)
+        assert rc == 0
+        assert calls == [tray_mod.NIM_DELETE, tray_mod.NIM_ADD]
+        assert tray._icon_added is True
+        assert tray._clipboard_registered is True
+        assert tray._retry_attempts_left > 0
+
+    def test_watchdog_recovers_on_shell_tray_hwnd_change_and_silent_icon_drop(self, monkeypatch):
+        import daemon.win32_tray as tray_mod
+
+        calls = []
+        state = {"shell_hwnd": 1000, "modify_ok": True}
+
+        def fake_notify(msg_flag, nid_ptr):
+            calls.append(msg_flag)
+            if msg_flag == tray_mod.NIM_MODIFY:
+                return state["modify_ok"]
+            return True
+
+        monkeypatch.setattr(tray_mod.shell32, "Shell_NotifyIconW", fake_notify)
+        monkeypatch.setattr(tray_mod.user32, "FindWindowW", lambda cls, title: state["shell_hwnd"])
+        monkeypatch.setattr(tray_mod.user32, "AddClipboardFormatListener", lambda hwnd: True)
+
+        tray = tray_mod.Win32DaemonTray()
+        tray._hwnd = 5678
+        tray._hicon = 1234
+        tray._running = True
+        tray._icon_added = True
+        tray._last_shell_tray_hwnd = 1000
+
+        # 1) Explorer / Windhawk recreated Shell_TrayWnd (new HWND 2000) without TaskbarCreated
+        state["shell_hwnd"] = 2000
+        assert tray._wndproc(5678, tray_mod.WM_TIMER, tray_mod._ID_TIMER_WATCHDOG, 0) == 0
+        assert calls == [tray_mod.NIM_DELETE, tray_mod.NIM_ADD]
+        assert tray._last_shell_tray_hwnd == 2000
+
+        # 2) Same Shell_TrayWnd, but Windhawk mod dropped our icon (NIM_MODIFY returns False)
+        calls.clear()
+        state["modify_ok"] = False
+        assert tray._wndproc(5678, tray_mod.WM_TIMER, tray_mod._ID_TIMER_WATCHDOG, 0) == 0
+        assert calls == [tray_mod.NIM_MODIFY, tray_mod.NIM_DELETE, tray_mod.NIM_ADD]
+        assert tray._icon_added is True
+
+    def test_update_status_readds_icon_when_modify_fails(self, monkeypatch):
+        import daemon.win32_tray as tray_mod
+
+        calls = []
+
+        def fake_notify(msg_flag, nid_ptr):
+            calls.append(msg_flag)
+            if msg_flag == tray_mod.NIM_MODIFY:
+                return False  # Simulate icon wiped by Explorer restart
+            return True
+
+        monkeypatch.setattr(tray_mod.shell32, "Shell_NotifyIconW", fake_notify)
+
+        tray = tray_mod.Win32DaemonTray()
+        tray._hwnd = 5678
+        tray._hicon = 1234
+        tray._running = True
+
+        tray.update_status(proxy_status="Прокси: ON (NL)")
+        assert calls == [tray_mod.NIM_MODIFY, tray_mod.NIM_ADD]
+        assert tray._icon_added is True
+
+    def test_add_tray_icon_with_retries_succeeds_after_transient_failures(self, monkeypatch):
+        import daemon.win32_tray as tray_mod
+
+        attempts = {"n": 0}
+
+        def fake_notify(msg_flag, nid_ptr):
+            attempts["n"] += 1
+            return attempts["n"] >= 3
+
+        monkeypatch.setattr(tray_mod.shell32, "Shell_NotifyIconW", fake_notify)
+        monkeypatch.setattr(tray_mod, "_NIM_ADD_RETRY_DELAY", 0.001)
+
+        tray = tray_mod.Win32DaemonTray()
+        tray._hicon = 1234
+        tray._running = True
+
+        assert tray._add_tray_icon_with_retries(5678) is True
+        assert attempts["n"] == 3
+        assert tray._icon_added is True

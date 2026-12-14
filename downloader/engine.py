@@ -8,8 +8,11 @@ downloader/engine.py
 - Корректная обработка исключений и мгновенная отмена через DownloadCancelledError.
 """
 
+import logging
 import threading
 from typing import Dict, Any, Optional, List, Tuple
+
+_log = logging.getLogger("downloader.engine")
 try:
     from core.paths import ensure_local_ytdlp_in_path
     ensure_local_ytdlp_in_path()
@@ -189,6 +192,11 @@ class YtdlpDownloadEngine:
                         err_low = str(pre_err).lower()
                         if any(k in err_low for k in ("postprocessing", "ffmpeg", "embed", "subtitle", "remux", "merge", "mutagen")):
                             raise
+                        _log.debug(
+                            "pre_extracted_info не сработал (%s: %s) — переход к extract_info",
+                            type(pre_err).__name__,
+                            pre_err,
+                        )
                         info = None
 
                 if not info:
@@ -210,5 +218,6 @@ class YtdlpDownloadEngine:
         except Exception as e:
             if cancel_event and cancel_event.is_set():
                 raise DownloadCancelledError("Загрузка отменена") from e
+            _log.exception("Непредвиденный сбой загрузчика для %s: %s", url, e)
             recent_logs = "\n".join(logger.debug_logs[-8:]) if hasattr(logger, "debug_logs") and logger.debug_logs else ""
             raise DownloaderException(f"Непредвиденный сбой загрузчика: {e}\nЛоги FFmpeg:\n{recent_logs}") from e

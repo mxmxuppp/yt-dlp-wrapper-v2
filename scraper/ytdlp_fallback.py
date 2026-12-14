@@ -55,9 +55,18 @@ class YtdlpFallback:
         proxy_url: Optional[str] = None,
         extract_flat: bool = False,
         cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
     ) -> MediaMetadata:
         if cancel_event and cancel_event.is_set():
             raise ScraperException("Запрос отменен")
+
+        def _compute_socket_timeout(default: float = 5.0) -> float:
+            if deadline is None:
+                return default
+            rem = deadline - time.monotonic()
+            if rem <= 0.2:
+                raise TimeoutError("Превышен таймаут yt-dlp")
+            return max(1.5, min(4.0, rem * 0.45))
 
         t0 = time.time()
         try:
@@ -70,6 +79,7 @@ class YtdlpFallback:
             raise ScraperException("Нативный модуль QuickJS-ng недоступен.")
 
         low_url = (url or "").strip().lower()
+        is_music_url = "music.youtube.com" in low_url
         is_playlist_url = "/playlist" in low_url or (
             "list=" in low_url
             and "v=" not in low_url
@@ -79,6 +89,9 @@ class YtdlpFallback:
             and "/embed/" not in low_url
         )
         use_flat = bool(extract_flat or is_playlist_url)
+        # InnerTube already tried VISIONOS right before yt-dlp fallback; focus on complementary clients
+        # so yt-dlp finishes inside the phase budget over slower proxies.
+        fallback_clients = ["web_remix", "tv_samsung", "web"] if is_music_url else ["tv_samsung", "web_embedded", "web"]
 
         ydl_opts: Dict[str, Any] = {
             "quiet": True,
@@ -87,12 +100,12 @@ class YtdlpFallback:
             "skip_download": True,
             "extract_flat": "in_playlist" if use_flat else False,
             "noplaylist": not is_playlist_url,
-            "socket_timeout": 5.0,
+            "socket_timeout": _compute_socket_timeout(),
             "retries": 0,
             "fragment_retries": 0,
             "file_access_retries": 1,
             "extractor_args": {
-                "youtube": {"player_client": ["tv_samsung", "visionos", "web_embedded", "web"]}
+                "youtube": {"player_client": fallback_clients}
             },
             "js_runtimes": {"quickjs": {}},
             "remote_components": ["ejs:github"],
@@ -101,6 +114,7 @@ class YtdlpFallback:
             ydl_opts["proxy"] = proxy_url
 
         authed_fallback: Optional[MediaMetadata] = None
+        authed_err: Optional[Exception] = None
         if self.cookie_manager and getattr(self.cookie_manager, "is_ready", False):
             try:
                 with self.cookie_manager.netscape_temp_file() as cookie_path:
@@ -109,20 +123,31 @@ class YtdlpFallback:
                     if authed_meta.has_rich_formats:
                         return authed_meta
                     authed_fallback = authed_meta
-            except LoginRequiredError:
+            except LoginRequiredError as e:
+                authed_err = e
                 if cancel_event and cancel_event.is_set():
                     raise ScraperException("Запрос отменен")
-            except ScraperException:
+            except ScraperException as e:
+                authed_err = e
                 if cancel_event and cancel_event.is_set():
                     raise
-            except Exception:
+            except Exception as e:
+                authed_err = e
                 if cancel_event and cancel_event.is_set():
                     raise ScraperException("Запрос отменен")
 
         if cancel_event and cancel_event.is_set():
             raise ScraperException("Запрос отменен")
 
+        if deadline is not None and (deadline - time.monotonic()) < 2.5:
+            if authed_fallback is not None:
+                return authed_fallback
+            if authed_err is not None:
+                raise authed_err
+            raise TimeoutError("Превышен таймаут yt-dlp")
+
         ydl_opts.pop("cookiefile", None)
+        ydl_opts["socket_timeout"] = _compute_socket_timeout()
         try:
             anon_meta = self._run_extraction(url, ydl_opts, t0, proxy_url, has_cookies=False, cancel_event=cancel_event)
             if anon_meta.has_rich_formats or authed_fallback is None:

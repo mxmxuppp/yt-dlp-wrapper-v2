@@ -168,6 +168,8 @@ def build_ydl_options(
     if is_audio:
         if clean_audio_fmt in ("webm", "mkv"):
             clean_audio_fmt = "opus"
+        elif clean_audio_fmt == "aac":
+            clean_audio_fmt = "m4a"
         if clean_audio_fmt == "opus":
             postprocessors.append({
                 "key": "FFmpegExtractAudio",
@@ -187,10 +189,10 @@ def build_ydl_options(
                 "preferredcodec": "mp3",
                 "preferredquality": pref_q,
             })
-        elif clean_audio_fmt in ("aac", "m4a"):
+        elif clean_audio_fmt == "m4a":
             postprocessors.append({
                 "key": "FFmpegExtractAudio",
-                "preferredcodec": clean_audio_fmt,
+                "preferredcodec": "m4a",
                 "preferredquality": str(audio_quality or "256"),
             })
         elif clean_audio_fmt in ("wav", "flac"):

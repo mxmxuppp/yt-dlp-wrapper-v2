@@ -12,8 +12,11 @@
     proxy: {},
     cookies: {},
     current_dir: '',
+    quick_folders: [],
+    quickFolderInputOpen: false,
     config: {},
     optionsMap: {},
+    currentSummary: null,
     defaultOptionIdx: 1,
     selectedOptionIdx: 1,
     spinnerTimer: null,
@@ -24,6 +27,11 @@
     pingInFlight: false,
     proxyStateCache: null,
     proxyFilterPresets: null,
+    editingCustomProfileId: null,
+    editingCustomProfileName: '',
+    editingFiltersProfileId: null,
+    editingFiltersProfileName: '',
+    syncingProfileLabel: '',
     activePromptCallback: null,
     activeConfirmYes: null,
     activeConfirmNo: null,
@@ -49,6 +57,12 @@
   const el = {
     badgeProxy: document.getElementById('badge-proxy'),
     badgeYt: document.getElementById('badge-yt'),
+    quickFoldersBar: document.getElementById('quick-folders-bar'),
+    quickFoldersList: document.getElementById('quick-folders-list'),
+    quickFolderAddWrap: document.getElementById('quick-folder-add-wrap'),
+    quickFolderInput: document.getElementById('quick-folder-input'),
+    btnQuickFolderBrowse: document.getElementById('btn-quick-folder-browse'),
+    btnQuickFolderAdd: document.getElementById('btn-quick-folder-add'),
     toastBanner: document.getElementById('toast-banner'),
     currentDir: document.getElementById('current-dir-display'),
     btnChangeDir: document.getElementById('btn-change-dir'),
@@ -99,6 +113,30 @@
     mediaThumbDuration: document.getElementById('media-thumb-duration'),
     mediaCardTitle: document.getElementById('media-card-title'),
     mediaCardMeta: document.getElementById('media-card-meta'),
+    mediaTrimmer: document.getElementById('media-trimmer'),
+    trimStage: document.getElementById('trim-stage'),
+    trimPillsLayer: document.getElementById('trim-pills-layer'),
+    trimPillStartWrap: document.getElementById('trim-pill-start-wrap'),
+    trimPillEndWrap: document.getElementById('trim-pill-end-wrap'),
+    trimPillStart: document.getElementById('trim-pill-start'),
+    trimPillEnd: document.getElementById('trim-pill-end'),
+    trimInputStart: document.getElementById('trim-input-start'),
+    trimInputEnd: document.getElementById('trim-input-end'),
+    trimTrackWrap: document.getElementById('trim-track-wrap'),
+    trimTrackRail: document.getElementById('trim-track-rail'),
+    trimChaptersLayer: document.getElementById('trim-chapters-layer'),
+    trimSbLayer: document.getElementById('trim-sb-layer'),
+    trimMaskLeft: document.getElementById('trim-mask-left'),
+    trimMaskRight: document.getElementById('trim-mask-right'),
+    trimSelectionBar: document.getElementById('trim-selection-bar'),
+    trimSnapGuide: document.getElementById('trim-snap-guide'),
+    trimHandleStart: document.getElementById('trim-handle-start'),
+    trimHandleEnd: document.getElementById('trim-handle-end'),
+    trimMetaBar: document.getElementById('trim-meta-bar'),
+    trimRangeSummary: document.getElementById('trim-range-summary'),
+    btnTrimSbToggle: document.getElementById('btn-trim-sb-toggle'),
+    btnTrimReset: document.getElementById('btn-trim-reset'),
+    trimTooltip: document.getElementById('trim-tooltip'),
     formatOptionsContainer: document.getElementById('format-options-container'),
     formatChoiceInput: document.getElementById('format-choice-input'),
     formatPromptRange: document.getElementById('format-prompt-range'),
@@ -210,6 +248,7 @@
     btnPxpNewCustom: document.getElementById('btn-pxp-new-custom'),
     btnPxpSharedSame: document.getElementById('btn-pxp-shared-same'),
 
+    customProxiesTitle: document.getElementById('custom-proxies-title'),
     customProxiesTextarea: document.getElementById('custom-proxies-textarea'),
     btnCustomPxSave: document.getElementById('btn-custom-px-save'),
     btnCustomPxImport: document.getElementById('btn-custom-px-import'),
@@ -386,6 +425,10 @@
     if (prevActive === el.screenComplete && screenEl !== el.screenComplete) {
       cancelAutoCloseTimer();
     }
+    if (prevActive === el.screenFormat && screenEl !== el.screenFormat) {
+      hideTrimTooltip();
+      cancelTrimInlineEdit();
+    }
     if (appState.activeScreenAnim) {
       try { appState.activeScreenAnim.cancel(); } catch (_) {}
       appState.activeScreenAnim = null;
@@ -432,6 +475,7 @@
       if (!silent) setTimeout(() => el.urlInput.focus(), 40);
     } else if (screenEl === el.screenFormat) {
       if (!silent) setTimeout(() => el.formatChoiceInput.focus(), 40);
+      requestAnimationFrame(() => positionTrimPills());
     } else if (screenEl === el.screenHistory) {
       loadHistoryList();
     } else if (screenEl === el.screenSettingsHub) {
@@ -679,6 +723,9 @@
       if (Math.abs(window.innerWidth - autoHeightState.lastClientWidth) >= 2) {
         autoHeightState.lastClientWidth = window.innerWidth;
         scheduleWindowHeightSync(false);
+        if (getActiveScreen() === el.screenFormat) {
+          positionTrimPills();
+        }
       }
     });
     // Live-adapt custom proxies textarea when user types/pastes lines
@@ -720,25 +767,29 @@
     if (state.proxy) appState.proxy = state.proxy;
     if (state.cookies) appState.cookies = state.cookies;
     if (state.current_dir) appState.current_dir = state.current_dir;
+    if (Array.isArray(state.quick_folders)) appState.quick_folders = state.quick_folders;
     if (state.config) appState.config = state.config;
     renderHeaderStatus();
+    renderQuickFolders();
   }
 
   function renderHeaderStatus() {
     const px = appState.proxy || {};
+    const pxHasAny = px.has_any_nodes !== undefined ? px.has_any_nodes : px.has_nodes;
     if (px.is_syncing && px.sync_mode === 'manual' && !px.is_running) {
       el.badgeProxy.textContent = 'Proxy (SYNC...)';
       el.badgeProxy.className = 'badge yellow clickable';
     } else if (!px.enabled) {
       el.badgeProxy.textContent = 'Proxy (OFF)';
       el.badgeProxy.className = 'badge white clickable';
-    } else if (px.has_nodes === false || px.country === 'NO NODES') {
+    } else if (pxHasAny === false || (!px.is_running && px.country === 'NO NODES')) {
       el.badgeProxy.textContent = 'Proxy (NO NODES)';
       el.badgeProxy.className = 'badge yellow clickable';
     } else if (px.is_running) {
       const shPart = px.shared_port_active ? ` :${px.shared_port || 10808}` : '';
       const syncPart = (px.is_syncing && px.sync_mode === 'manual') ? ' SYNC' : '';
-      el.badgeProxy.textContent = `Proxy (${px.country || 'ON'}${shPart}${syncPart})`;
+      const dispCountry = (px.country && px.country !== 'NO NODES') ? px.country : (px.shared_country || 'ON');
+      el.badgeProxy.textContent = `Proxy (${dispCountry}${shPart}${syncPart})`;
       el.badgeProxy.className = 'badge green clickable';
     } else {
       el.badgeProxy.textContent = 'Proxy (OFF)';
@@ -791,6 +842,9 @@
     cancelAutoCloseTimer();
     closeTuiPrompt();
     closeConfirmModal();
+    closeQuickFolderInput();
+    hideTrimTooltip();
+    cancelTrimInlineEdit();
     if (appState.isDownloading) return;
     const active = getActiveScreen();
     if (active === el.screenScraping) return;
@@ -820,11 +874,266 @@
       if (res && res.success && res.path) {
         appState.current_dir = res.path;
         el.currentDir.textContent = res.path;
+        if (Array.isArray(res.quick_folders)) {
+          appState.quick_folders = res.quick_folders;
+        }
+        renderQuickFolders();
         showToast('Папка обновлена', 'ok');
       }
     } catch (e) {
       showToast('Не удалось выбрать папку', 'err');
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // Quick Folders Bar in Header
+  // --------------------------------------------------------------------------
+  function formatQuickFolderLabel(rawPath) {
+    const cleaned = String(rawPath || '').trim().replace(/[\\/]+$/, '');
+    if (!cleaned) return '';
+    const parts = cleaned.split(/[\\/]/).filter(Boolean);
+    const leaf = parts.length ? parts[parts.length - 1] : cleaned;
+    if (leaf.length > 14) {
+      return `${leaf.slice(0, 6)}...${leaf.slice(-6)}`;
+    }
+    return leaf;
+  }
+
+  function renderQuickFolders() {
+    if (!el.quickFoldersList) return;
+    const folders = Array.isArray(appState.quick_folders) ? appState.quick_folders : [];
+    const curNorm = (appState.current_dir || '').replace(/[\\/]+$/, '').toLowerCase();
+    el.quickFoldersList.innerHTML = '';
+
+    folders.forEach((item) => {
+      if (!item || !item.path) return;
+      const itemNorm = String(item.path).replace(/[\\/]+$/, '').toLowerCase();
+      const isActive = item.active !== undefined ? Boolean(item.active) : (Boolean(curNorm) && itemNorm === curNorm);
+      const label = item.label || formatQuickFolderLabel(item.path);
+
+      const pill = document.createElement('div');
+      pill.className = 'qf-pill' + (isActive ? ' active' : '') + (item.exists === false ? ' missing' : '');
+      pill.setAttribute('role', 'button');
+      pill.setAttribute('tabindex', '0');
+      pill.setAttribute('data-path', item.path);
+      pill.title = item.exists === false ? `${item.path} (папка отсутствует на диске)` : item.path;
+
+      const textSpan = document.createElement('span');
+      textSpan.className = 'qf-label';
+      textSpan.textContent = label;
+      pill.appendChild(textSpan);
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'qf-remove';
+      rmBtn.textContent = '—';
+      rmBtn.title = 'Убрать из быстрых папок';
+      rmBtn.setAttribute('aria-label', `Удалить ${label} из быстрых папок`);
+      rmBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        await handleRemoveQuickFolder(item.path, label);
+      });
+      pill.appendChild(rmBtn);
+
+      pill.addEventListener('click', () => handleSelectQuickFolder(item.path, label));
+      pill.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handleSelectQuickFolder(item.path, label);
+        }
+      });
+
+      el.quickFoldersList.appendChild(pill);
+    });
+  }
+
+  async function handleSelectQuickFolder(folderPath, label) {
+    try {
+      const res = await window.pywebview.api.select_quick_folder(folderPath);
+      if (res && Array.isArray(res.quick_folders)) {
+        appState.quick_folders = res.quick_folders;
+      }
+      if (res && res.success && res.path) {
+        appState.current_dir = res.path;
+        el.currentDir.textContent = res.path;
+        renderQuickFolders();
+        showToast(`Папка: ${label || formatQuickFolderLabel(res.path)}`, 'ok', 2200);
+        return;
+      }
+      renderQuickFolders();
+      if (res && res.missing) {
+        const target = res.resolved_path || folderPath;
+        showConfirmModal(
+          `Папка «${target}» не найдена на диске. Создать её заново?`,
+          async () => {
+            await submitAddQuickFolderPath(target, true);
+          },
+          null,
+          {
+            title: 'ПАПКА НЕ НАЙДЕНА',
+            yesLabel: '[ Создать папку ]',
+            noLabel: '[ Отмена (Esc) ]',
+          }
+        );
+        return;
+      }
+      showToast((res && res.error) || 'Не удалось выбрать папку', 'err');
+    } catch (e) {
+      showToast('Ошибка переключения папки', 'err');
+    }
+  }
+
+  async function handleRemoveQuickFolder(folderPath, label) {
+    try {
+      const res = await window.pywebview.api.remove_quick_folder(folderPath);
+      if (res && Array.isArray(res.quick_folders)) {
+        appState.quick_folders = res.quick_folders;
+      }
+      renderQuickFolders();
+      if (res && res.removed) {
+        showToast(`Убрано: ${label}`, 'info', 2000);
+      }
+    } catch (e) {
+      showToast('Не удалось убрать папку', 'err');
+    }
+  }
+
+  function openQuickFolderInput() {
+    if (!el.quickFolderAddWrap || !el.quickFolderInput || !el.btnQuickFolderAdd) return;
+    appState.quickFolderInputOpen = true;
+    el.quickFolderAddWrap.classList.remove('hidden');
+    el.btnQuickFolderAdd.classList.add('open');
+    el.btnQuickFolderAdd.title = 'Закрыть поле ввода (Esc)';
+    el.quickFolderInput.classList.remove('error');
+    el.quickFolderInput.value = '';
+    setTimeout(() => {
+      if (appState.quickFolderInputOpen && el.quickFolderInput) el.quickFolderInput.focus();
+    }, 20);
+  }
+
+  function closeQuickFolderInput() {
+    if (!el.quickFolderAddWrap || !el.quickFolderInput || !el.btnQuickFolderAdd) return;
+    appState.quickFolderInputOpen = false;
+    el.quickFolderAddWrap.classList.add('hidden');
+    el.btnQuickFolderAdd.classList.remove('open');
+    el.btnQuickFolderAdd.title = 'Добавить быструю папку';
+    el.quickFolderInput.classList.remove('error');
+    el.quickFolderInput.value = '';
+  }
+
+  async function submitAddQuickFolderPath(rawPath, createIfMissing) {
+    const cleaned = String(rawPath || '').trim();
+    if (!cleaned) {
+      closeQuickFolderInput();
+      return;
+    }
+    try {
+      const res = await window.pywebview.api.add_quick_folder(cleaned, Boolean(createIfMissing));
+      if (res && Array.isArray(res.quick_folders)) {
+        appState.quick_folders = res.quick_folders;
+      }
+      if (res && res.success) {
+        if (res.path) {
+          appState.current_dir = res.path;
+          el.currentDir.textContent = res.path;
+        }
+        closeQuickFolderInput();
+        renderQuickFolders();
+        if (el.quickFoldersList) {
+          el.quickFoldersList.scrollLeft = el.quickFoldersList.scrollWidth;
+        }
+        const msg = res.created
+          ? `Создана и добавлена: ${res.label}`
+          : (res.already_present ? `Папка уже в списке: ${res.label}` : `Добавлена: ${res.label}`);
+        showToast(msg, 'ok', 2600);
+        return;
+      }
+      if (res && res.needs_create) {
+        const target = res.resolved_path || cleaned;
+        showConfirmModal(
+          `Папка «${target}» не существует. Создать её и добавить в быстрые?`,
+          async () => {
+            await submitAddQuickFolderPath(target, true);
+          },
+          () => {
+            if (appState.quickFolderInputOpen && el.quickFolderInput) {
+              setTimeout(() => el.quickFolderInput.focus(), 20);
+            }
+          },
+          {
+            title: 'СОЗДАНИЕ ПАПКИ',
+            yesLabel: '[ Создать и добавить ]',
+            noLabel: '[ Отмена (Esc) ]',
+          }
+        );
+        return;
+      }
+      if (el.quickFolderInput) {
+        el.quickFolderInput.classList.add('error');
+        el.quickFolderInput.focus();
+      }
+      showToast((res && res.error) || 'Некорректный путь к папке', 'err', 3600);
+    } catch (e) {
+      showToast('Не удалось добавить папку', 'err');
+    }
+  }
+
+  if (el.btnQuickFolderBrowse) {
+    el.btnQuickFolderBrowse.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        const picker = (window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder_path)
+          ? window.pywebview.api.pick_folder_path
+          : null;
+        if (!picker) return;
+        const res = await picker();
+        if (res && res.success && res.path) {
+          if (el.quickFolderInput) {
+            el.quickFolderInput.value = res.path;
+            el.quickFolderInput.classList.remove('error');
+          }
+          await submitAddQuickFolderPath(res.path, false);
+        } else if (appState.quickFolderInputOpen && el.quickFolderInput) {
+          el.quickFolderInput.focus();
+        }
+      } catch (_) {
+        showToast('Не удалось открыть выбор папки', 'err');
+      }
+    });
+  }
+  if (el.btnQuickFolderAdd) {
+    el.btnQuickFolderAdd.addEventListener('click', () => {
+      if (appState.quickFolderInputOpen) {
+        closeQuickFolderInput();
+      } else {
+        openQuickFolderInput();
+      }
+    });
+  }
+  if (el.quickFolderInput) {
+    el.quickFolderInput.addEventListener('input', () => {
+      el.quickFolderInput.classList.remove('error');
+    });
+    el.quickFolderInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        submitAddQuickFolderPath(el.quickFolderInput.value, false);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeQuickFolderInput();
+      }
+    });
+  }
+  if (el.quickFoldersList) {
+    el.quickFoldersList.addEventListener('wheel', (e) => {
+      if (el.quickFoldersList.scrollWidth > el.quickFoldersList.clientWidth && Math.abs(e.deltaY) > 0) {
+        e.preventDefault();
+        el.quickFoldersList.scrollLeft += e.deltaY;
+      }
+    }, { passive: false });
   }
 
   // --------------------------------------------------------------------------
@@ -870,6 +1179,7 @@
     }
 
     const mySeq = ++appState.activeScrapeSeq;
+    resetTrimState();
     showScreen(el.screenScraping);
     startSpinner();
 
@@ -897,7 +1207,7 @@
           chosen = summary.recommended_option || (summary.video_options && summary.video_options[0]) || (summary.audio_menu_options && summary.audio_menu_options[0]);
         }
         if (chosen) {
-          requestStartDownload(chosen.id, chosen.label);
+          requestStartDownload(chosen.id, chosen.label, chosen);
           return;
         }
       }
@@ -940,7 +1250,819 @@
   el.btnCancelScrape.addEventListener('click', cancelActiveScrape);
 
   // --------------------------------------------------------------------------
-  // Screen 3: Format Selection
+  // Interactive Timeline Trimmer + Chapters + SponsorBlock
+  // --------------------------------------------------------------------------
+  const trimState = {
+    mediaId: '',
+    duration: 0,
+    start: 0,
+    end: 0,
+    chapters: [],
+    sbSegments: [],
+    sbCutIds: new Set(),
+    sbReqSeq: 0,
+    dragging: null,
+    editing: null,
+    snapTimer: null,
+  };
+
+  function resetTrimState() {
+    trimState.mediaId = '';
+    trimState.duration = 0;
+    trimState.start = 0;
+    trimState.end = 0;
+    trimState.chapters = [];
+    trimState.sbSegments = [];
+    trimState.sbCutIds = new Set();
+    trimState.sbReqSeq += 1;
+    trimState.dragging = null;
+    cancelTrimInlineEdit();
+    hideTrimTooltip();
+    if (el.mediaTrimmer) el.mediaTrimmer.classList.add('hidden');
+  }
+
+  function formatTrimTime(rawSec, forceHours = false) {
+    const s = Math.max(0, Math.round(Number(rawSec) || 0));
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const secs = s % 60;
+    if (hrs > 0 || forceHours) {
+      return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+
+  function parseTrimTimeInput(raw, maxDuration) {
+    const s = String(raw || '').trim().replace(/,/g, '.');
+    if (!s) return null;
+    let total = NaN;
+    if (s.includes(':')) {
+      const parts = s.split(':').map((p) => p.trim());
+      if (parts.length < 2 || parts.length > 3) return null;
+      const nums = parts.map((p) => Number(p));
+      if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+      if (parts.length === 2) {
+        const [m, sec] = nums;
+        if (!Number.isInteger(m) || sec >= 60) return null;
+        total = m * 60 + sec;
+      } else {
+        const [h, m, sec] = nums;
+        if (!Number.isInteger(h) || !Number.isInteger(m) || m >= 60 || sec >= 60) return null;
+        total = h * 3600 + m * 60 + sec;
+      }
+    } else {
+      if (!/^\d+(\.\d+)?$/.test(s)) return null;
+      total = Number(s);
+    }
+    if (!Number.isFinite(total) || total < 0) return null;
+    return Math.max(0, Math.min(maxDuration, total));
+  }
+
+  function formatBytesRu(bytes) {
+    const b = Number(bytes) || 0;
+    if (b <= 0) return '';
+    if (b < 1024 * 1024) return `${Math.max(1, Math.round(b / 1024))} КБ`;
+    if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} МБ`;
+    return `${(b / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
+  }
+
+  function showTrimTooltip(clientX, anchorTopY, opts) {
+    if (!el.trimTooltip) return;
+    el.trimTooltip.innerHTML = '';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'trim-tooltip-top';
+    if (opts.color) {
+      const dot = document.createElement('span');
+      dot.className = 'trim-tooltip-dot';
+      dot.style.background = opts.color;
+      topRow.appendChild(dot);
+    }
+    const titleEl = document.createElement('span');
+    titleEl.className = 'trim-tooltip-title';
+    titleEl.textContent = opts.title || '';
+    topRow.appendChild(titleEl);
+    el.trimTooltip.appendChild(topRow);
+
+    if (opts.time || opts.hint) {
+      const bottomRow = document.createElement('div');
+      bottomRow.className = 'trim-tooltip-bottom';
+      if (opts.time) {
+        const timeEl = document.createElement('span');
+        timeEl.className = 'trim-tooltip-time';
+        timeEl.textContent = opts.time;
+        bottomRow.appendChild(timeEl);
+      }
+      if (opts.hint) {
+        const hintEl = document.createElement('span');
+        hintEl.className = 'trim-tooltip-hint';
+        hintEl.textContent = opts.hint;
+        bottomRow.appendChild(hintEl);
+      }
+      el.trimTooltip.appendChild(bottomRow);
+    }
+
+    el.trimTooltip.classList.remove('hidden');
+    const rect = el.trimTooltip.getBoundingClientRect();
+    const halfW = (rect.width || 110) / 2;
+    const pad = 10;
+    const clampedX = Math.max(pad + halfW, Math.min(window.innerWidth - pad - halfW, clientX));
+    const stageTop = el.trimStage ? el.trimStage.getBoundingClientRect().top : anchorTopY;
+    const topY = Math.max(30, stageTop - 4);
+    el.trimTooltip.style.left = `${clampedX}px`;
+    el.trimTooltip.style.top = `${topY}px`;
+  }
+
+  function hideTrimTooltip() {
+    if (el.trimTooltip) el.trimTooltip.classList.add('hidden');
+  }
+
+  function getSnapTargets() {
+    const targets = [0, trimState.duration];
+    for (const ch of trimState.chapters) {
+      if (Number.isFinite(ch.start_time)) targets.push(ch.start_time);
+      if (Number.isFinite(ch.end_time)) targets.push(ch.end_time);
+    }
+    for (const seg of trimState.sbSegments) {
+      if (Number.isFinite(seg.start)) targets.push(seg.start);
+      if (Number.isFinite(seg.end)) targets.push(seg.end);
+    }
+    return targets;
+  }
+
+  function snapTrimTime(rawSec, skipSnap) {
+    if (skipSnap || trimState.duration <= 0) {
+      return { value: rawSec, snapped: false, snapSec: null };
+    }
+    const threshold = Math.max(0.45, trimState.duration * 0.014);
+    let best = null;
+    let bestDist = threshold + 1;
+    for (const t of getSnapTargets()) {
+      const d = Math.abs(t - rawSec);
+      if (d <= threshold && d < bestDist) {
+        best = t;
+        bestDist = d;
+      }
+    }
+    if (best !== null) {
+      return { value: best, snapped: true, snapSec: best };
+    }
+    return { value: rawSec, snapped: false, snapSec: null };
+  }
+
+  function flashSnapGuide(snapSec, handleEl) {
+    if (!el.trimSnapGuide || trimState.duration <= 0) return;
+    if (snapSec === null || snapSec === undefined) {
+      el.trimSnapGuide.classList.add('hidden');
+      if (handleEl) handleEl.classList.remove('snapped');
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, (snapSec / trimState.duration) * 100));
+    el.trimSnapGuide.style.left = `${pct}%`;
+    el.trimSnapGuide.classList.remove('hidden');
+    if (handleEl) handleEl.classList.add('snapped');
+  }
+
+  function initTrimmerForSummary(summary) {
+    resetTrimState();
+    const dur = Number(summary && summary.duration_seconds) || 0;
+    if (!el.mediaTrimmer || dur <= 0 || (summary && summary.is_playlist)) {
+      return;
+    }
+    trimState.mediaId = String((summary && summary.media_id) || '');
+    trimState.duration = dur;
+    trimState.start = 0;
+    trimState.end = dur;
+    trimState.chapters = Array.isArray(summary && summary.chapters) ? summary.chapters : [];
+
+    el.mediaTrimmer.classList.remove('hidden');
+    renderTrimChapters();
+    renderTrimSponsorBlock();
+    updateTrimmerVisuals();
+    requestAnimationFrame(() => positionTrimPills());
+
+    if (trimState.mediaId && window.pywebview && window.pywebview.api && window.pywebview.api.fetch_sponsorblock) {
+      fetchSponsorBlockForCurrent(trimState.mediaId);
+    }
+  }
+
+  async function fetchSponsorBlockForCurrent(videoId) {
+    const mySeq = ++trimState.sbReqSeq;
+    try {
+      const res = await window.pywebview.api.fetch_sponsorblock(videoId);
+      if (mySeq !== trimState.sbReqSeq || trimState.mediaId !== videoId) return;
+      if (res && res.success && Array.isArray(res.segments)) {
+        trimState.sbSegments = res.segments.map((s, idx) => ({
+          id: String(s.uuid || s.id || `sb_${idx}`),
+          category: String(s.category || ''),
+          label: String(s.label || s.category_label || s.category || ''),
+          color: String(s.color || '#00d400'),
+          start: Number(s.start_time !== undefined ? s.start_time : s.start) || 0,
+          end: Number(s.end_time !== undefined ? s.end_time : s.end) || 0,
+          is_poi: Boolean(s.is_poi),
+          cuttable: Boolean(s.is_cuttable !== undefined ? s.is_cuttable : s.cuttable),
+        }));
+        renderTrimSponsorBlock();
+        updateTrimmerVisuals();
+        scheduleWindowHeightSync(false);
+      }
+    } catch (_) {
+      /* ignore silent SB fetch failure */
+    }
+  }
+
+  function renderTrimChapters() {
+    if (!el.trimChaptersLayer) return;
+    el.trimChaptersLayer.innerHTML = '';
+    const dur = trimState.duration;
+    if (dur <= 0) return;
+
+    const chapters = trimState.chapters.length > 0
+      ? trimState.chapters
+      : [{ title: 'Всё видео', start_time: 0, end_time: dur, _synthetic: true }];
+
+    chapters.forEach((ch, idx) => {
+      const s = Math.max(0, Math.min(dur, Number(ch.start_time) || 0));
+      const e = Math.max(s, Math.min(dur, Number(ch.end_time) || dur));
+      if (e - s <= 0.05) return;
+
+      const leftPct = (s / dur) * 100;
+      const widthPct = ((e - s) / dur) * 100;
+      const seg = document.createElement('div');
+      seg.className = 'trim-chapter-seg';
+      seg.style.left = `${leftPct}%`;
+      seg.style.width = chapters.length > 1 && idx < chapters.length - 1
+        ? `calc(${widthPct}% - 2px)`
+        : `${widthPct}%`;
+
+      if (!ch._synthetic) {
+        const rangeText = `${formatTrimTime(s)} – ${formatTrimTime(e)}`;
+        seg.addEventListener('mouseenter', (ev) => {
+          const r = el.trimTrackRail.getBoundingClientRect();
+          showTrimTooltip(ev.clientX, r.top, {
+            title: ch.title || `Часть ${idx + 1}`,
+            time: rangeText,
+            hint: '2× клик',
+          });
+        });
+        seg.addEventListener('mousemove', (ev) => {
+          const r = el.trimTrackRail.getBoundingClientRect();
+          showTrimTooltip(ev.clientX, r.top, {
+            title: ch.title || `Часть ${idx + 1}`,
+            time: rangeText,
+            hint: '2× клик',
+          });
+        });
+        seg.addEventListener('mouseleave', hideTrimTooltip);
+      }
+
+      el.trimChaptersLayer.appendChild(seg);
+    });
+  }
+
+  function renderTrimSponsorBlock() {
+    if (!el.trimSbLayer) return;
+    el.trimSbLayer.innerHTML = '';
+    const dur = trimState.duration;
+    if (dur <= 0 || !trimState.sbSegments.length) return;
+
+    trimState.sbSegments.forEach((seg) => {
+      if (seg.is_poi) {
+        const pct = Math.max(0, Math.min(100, (seg.start / dur) * 100));
+        const pin = document.createElement('div');
+        pin.className = 'trim-sb-poi';
+        pin.style.left = `${pct}%`;
+        if (seg.color) pin.style.background = seg.color;
+        const tStr = formatTrimTime(seg.start);
+        pin.addEventListener('mouseenter', (ev) => {
+          const r = el.trimTrackRail.getBoundingClientRect();
+          showTrimTooltip(ev.clientX, r.top, {
+            color: seg.color || '#b5456f',
+            title: seg.label || 'Главный момент',
+            time: tStr,
+            hint: 'клик — старт',
+          });
+        });
+        pin.addEventListener('mousemove', (ev) => {
+          const r = el.trimTrackRail.getBoundingClientRect();
+          showTrimTooltip(ev.clientX, r.top, {
+            color: seg.color || '#b5456f',
+            title: seg.label || 'Главный момент',
+            time: tStr,
+            hint: 'клик — старт',
+          });
+        });
+        pin.addEventListener('mouseleave', hideTrimTooltip);
+        pin.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const minGap = Math.min(1, dur);
+          trimState.start = Math.max(0, Math.min(trimState.end - minGap, seg.start));
+          updateTrimmerVisuals();
+          updateFormatDynamicSizes();
+          showToast(`Начало с главного момента (${tStr})`, 'info', 2000);
+        });
+        el.trimSbLayer.appendChild(pin);
+        return;
+      }
+
+      const s = Math.max(0, Math.min(dur, Number(seg.start) || 0));
+      const e = Math.max(s, Math.min(dur, Number(seg.end) || 0));
+      if (e - s <= 0.1) return;
+
+      const leftPct = (s / dur) * 100;
+      const widthPct = Math.max(0.45, ((e - s) / dur) * 100);
+      const bar = document.createElement('div');
+      const isCut = trimState.sbCutIds.has(seg.id);
+      bar.className = 'trim-sb-seg' + (isCut ? ' is-cut' : '');
+      bar.style.left = `${leftPct}%`;
+      bar.style.width = `${widthPct}%`;
+      bar.style.backgroundColor = seg.color || '#2f8f3f';
+
+      const rangeText = `${formatTrimTime(s)} – ${formatTrimTime(e)}`;
+      const buildTooltipOpts = () => {
+        const activeCut = trimState.sbCutIds.has(seg.id);
+        let hint = '';
+        if (seg.cuttable) {
+          hint = activeCut ? 'вырезано · клик' : 'клик — вырез';
+        }
+        return {
+          color: seg.color || '#2f8f3f',
+          title: seg.label || seg.category,
+          time: rangeText,
+          hint,
+        };
+      };
+
+      bar.addEventListener('mouseenter', (ev) => {
+        const r = el.trimTrackRail.getBoundingClientRect();
+        showTrimTooltip(ev.clientX, r.top, buildTooltipOpts());
+      });
+      bar.addEventListener('mousemove', (ev) => {
+        const r = el.trimTrackRail.getBoundingClientRect();
+        showTrimTooltip(ev.clientX, r.top, buildTooltipOpts());
+      });
+      bar.addEventListener('mouseleave', hideTrimTooltip);
+
+      if (seg.cuttable) {
+        bar.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (trimState.sbCutIds.has(seg.id)) {
+            trimState.sbCutIds.delete(seg.id);
+          } else {
+            trimState.sbCutIds.add(seg.id);
+          }
+          bar.classList.toggle('is-cut', trimState.sbCutIds.has(seg.id));
+          updateTrimmerVisuals();
+          updateFormatDynamicSizes();
+          const r = el.trimTrackRail.getBoundingClientRect();
+          showTrimTooltip(ev.clientX, r.top, buildTooltipOpts());
+        });
+      }
+
+      el.trimSbLayer.appendChild(bar);
+    });
+  }
+
+  function getActiveCutSegmentsInBounds() {
+    if (!trimState.sbCutIds.size || trimState.duration <= 0) return [];
+    const out = [];
+    for (const seg of trimState.sbSegments) {
+      if (!seg.cuttable || !trimState.sbCutIds.has(seg.id)) continue;
+      const cs = Math.max(trimState.start, seg.start);
+      const ce = Math.min(trimState.end, seg.end);
+      if (ce - cs > 0.25) {
+        out.push([Number(cs.toFixed(3)), Number(ce.toFixed(3))]);
+      }
+    }
+    return out;
+  }
+
+  function computeClientKeptDuration() {
+    const dur = trimState.duration;
+    if (dur <= 0) return 0;
+    const s = Math.max(0, Math.min(dur, trimState.start));
+    const e = Math.max(s, Math.min(dur, trimState.end));
+    const cuts = getActiveCutSegmentsInBounds().sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const [cs, ce] of cuts) {
+      if (!merged.length || cs > merged[merged.length - 1][1]) {
+        merged.push([cs, ce]);
+      } else {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], ce);
+      }
+    }
+    let kept = 0;
+    let cur = s;
+    for (const [cs, ce] of merged) {
+      if (cs > cur) kept += cs - cur;
+      cur = Math.max(cur, ce);
+    }
+    if (cur < e) kept += e - cur;
+    return Math.max(0, kept);
+  }
+
+  function isTrimRangeModified() {
+    if (trimState.duration <= 0) return false;
+    return trimState.start > 0.25 || (trimState.duration - trimState.end) > 0.25;
+  }
+
+  function positionTrimPills() {
+    if (!el.trimTrackRail || !el.trimPillStartWrap || !el.trimPillEndWrap || trimState.duration <= 0) return;
+    const railW = el.trimTrackRail.getBoundingClientRect().width;
+    if (railW <= 20) return;
+
+    const pStartW = Math.max(40, el.trimPillStartWrap.getBoundingClientRect().width || 44);
+    const pEndW = Math.max(40, el.trimPillEndWrap.getBoundingClientRect().width || 44);
+
+    let x1 = (trimState.start / trimState.duration) * railW;
+    let x2 = (trimState.end / trimState.duration) * railW;
+
+    x1 = Math.max(pStartW / 2, Math.min(railW - pStartW / 2, x1));
+    x2 = Math.max(pEndW / 2, Math.min(railW - pEndW / 2, x2));
+
+    const minSep = (pStartW + pEndW) / 2 + 6;
+    if (x2 - x1 < minSep) {
+      const mid = (x1 + x2) / 2;
+      x1 = mid - minSep / 2;
+      x2 = mid + minSep / 2;
+      if (x1 < pStartW / 2) {
+        const shift = pStartW / 2 - x1;
+        x1 += shift;
+        x2 += shift;
+      }
+      if (x2 > railW - pEndW / 2) {
+        const shift = x2 - (railW - pEndW / 2);
+        x1 = Math.max(pStartW / 2, x1 - shift);
+        x2 -= shift;
+      }
+    }
+
+    el.trimPillStartWrap.style.left = `${x1}px`;
+    el.trimPillEndWrap.style.left = `${x2}px`;
+  }
+
+  function updateTrimmerVisuals() {
+    const dur = trimState.duration;
+    if (dur <= 0) return;
+
+    const startPct = Math.max(0, Math.min(100, (trimState.start / dur) * 100));
+    const endPct = Math.max(startPct, Math.min(100, (trimState.end / dur) * 100));
+
+    if (el.trimHandleStart) {
+      el.trimHandleStart.style.left = `${startPct}%`;
+      el.trimHandleStart.setAttribute('aria-valuemin', '0');
+      el.trimHandleStart.setAttribute('aria-valuemax', String(Math.round(trimState.end)));
+      el.trimHandleStart.setAttribute('aria-valuenow', String(Math.round(trimState.start)));
+    }
+    if (el.trimHandleEnd) {
+      el.trimHandleEnd.style.left = `${endPct}%`;
+      el.trimHandleEnd.setAttribute('aria-valuemin', String(Math.round(trimState.start)));
+      el.trimHandleEnd.setAttribute('aria-valuemax', String(Math.round(dur)));
+      el.trimHandleEnd.setAttribute('aria-valuenow', String(Math.round(trimState.end)));
+    }
+    if (el.trimMaskLeft) el.trimMaskLeft.style.width = `${startPct}%`;
+    if (el.trimMaskRight) el.trimMaskRight.style.width = `${Math.max(0, 100 - endPct)}%`;
+    if (el.trimSelectionBar) {
+      el.trimSelectionBar.style.left = `${startPct}%`;
+      el.trimSelectionBar.style.width = `${Math.max(0, endPct - startPct)}%`;
+    }
+
+    const forceHrs = dur >= 3600;
+    const startModified = trimState.start > 0.25;
+    const endModified = (dur - trimState.end) > 0.25;
+    const rangeModified = startModified || endModified;
+    if (el.trimStage) {
+      el.trimStage.classList.toggle('is-modified', rangeModified);
+    }
+    if (el.trimHandleStart) {
+      el.trimHandleStart.classList.toggle('modified', startModified);
+    }
+    if (el.trimHandleEnd) {
+      el.trimHandleEnd.classList.toggle('modified', endModified);
+    }
+    if (el.trimPillStart && trimState.editing !== 'start') {
+      el.trimPillStart.textContent = formatTrimTime(trimState.start, forceHrs);
+      el.trimPillStart.classList.toggle('modified', startModified);
+    }
+    if (el.trimPillEnd && trimState.editing !== 'end') {
+      el.trimPillEnd.textContent = formatTrimTime(trimState.end, forceHrs);
+      el.trimPillEnd.classList.toggle('modified', endModified);
+    }
+
+    positionTrimPills();
+
+    // Quiet micro-footer: hidden unless trimmed OR SponsorBlock segments exist
+    const cuttableSb = trimState.sbSegments.filter((s) => s.cuttable);
+    const activeCuts = getActiveCutSegmentsInBounds();
+    const hasAnySb = trimState.sbSegments.length > 0;
+    const showMeta = rangeModified || hasAnySb || trimState.sbCutIds.size > 0;
+
+    if (el.trimMetaBar) {
+      el.trimMetaBar.classList.toggle('hidden', !showMeta);
+    }
+    if (showMeta && el.trimRangeSummary) {
+      const kept = computeClientKeptDuration();
+      const parts = [];
+      if (rangeModified) {
+        parts.push(`Отрезок ${formatTrimTime(trimState.start, forceHrs)}–${formatTrimTime(trimState.end, forceHrs)} (${formatTrimTime(kept, forceHrs)})`);
+      } else if (activeCuts.length > 0) {
+        parts.push(`Итого: ${formatTrimTime(kept, forceHrs)} (вырезано ${activeCuts.length})`);
+      } else if (hasAnySb) {
+        parts.push(`SponsorBlock: ${trimState.sbSegments.length} сегм.`);
+      }
+      if (rangeModified && activeCuts.length > 0) {
+        parts.push(`−SB: ${activeCuts.length}`);
+      }
+      el.trimRangeSummary.textContent = parts.join(' │ ');
+    }
+
+    if (el.btnTrimSbToggle) {
+      if (cuttableSb.length > 0) {
+        const allActive = cuttableSb.every((s) => trimState.sbCutIds.has(s.id));
+        const cutCount = trimState.sbCutIds.size;
+        el.btnTrimSbToggle.classList.remove('hidden');
+        el.btnTrimSbToggle.classList.toggle('active', cutCount > 0);
+        el.btnTrimSbToggle.textContent = cutCount > 0
+          ? `[SB: вырезка ${cutCount}/${cuttableSb.length}]`
+          : `[SB: вырезать ${cuttableSb.length}]`;
+        el.btnTrimSbToggle.title = allActive
+          ? 'Отключить вырезку всех SponsorBlock сегментов'
+          : 'Вырезать все рекламные/вспомогательные сегменты SponsorBlock';
+      } else {
+        el.btnTrimSbToggle.classList.add('hidden');
+      }
+    }
+
+    if (el.btnTrimReset) {
+      el.btnTrimReset.classList.toggle('hidden', !rangeModified && trimState.sbCutIds.size === 0);
+    }
+  }
+
+  function startTrimInlineEdit(which) {
+    if (trimState.duration <= 0) return;
+    cancelTrimInlineEdit();
+    trimState.editing = which;
+    const isStart = which === 'start';
+    const pillBtn = isStart ? el.trimPillStart : el.trimPillEnd;
+    const inp = isStart ? el.trimInputStart : el.trimInputEnd;
+    if (!pillBtn || !inp) return;
+
+    pillBtn.classList.add('hidden');
+    inp.classList.remove('hidden', 'error');
+    inp.value = formatTrimTime(isStart ? trimState.start : trimState.end, trimState.duration >= 3600);
+    positionTrimPills();
+    inp.focus();
+    inp.select();
+  }
+
+  function cancelTrimInlineEdit() {
+    if (!trimState.editing) return;
+    const which = trimState.editing;
+    trimState.editing = null;
+    if (el.trimPillStart) el.trimPillStart.classList.remove('hidden');
+    if (el.trimPillEnd) el.trimPillEnd.classList.remove('hidden');
+    if (el.trimInputStart) el.trimInputStart.classList.add('hidden');
+    if (el.trimInputEnd) el.trimInputEnd.classList.add('hidden');
+    if (which && trimState.duration > 0) {
+      updateTrimmerVisuals();
+    }
+  }
+
+  function commitTrimInlineEdit(which) {
+    if (trimState.editing !== which) return;
+    const isStart = which === 'start';
+    const inp = isStart ? el.trimInputStart : el.trimInputEnd;
+    const parsed = parseTrimTimeInput(inp ? inp.value : '', trimState.duration);
+    if (parsed === null) {
+      if (inp) inp.classList.add('error');
+      showToast('Введите время в формате MM:SS или секунды', 'err', 2400);
+      cancelTrimInlineEdit();
+      return;
+    }
+    const minGap = Math.min(1, trimState.duration);
+    if (isStart) {
+      trimState.start = Math.max(0, Math.min(trimState.end - minGap, parsed));
+    } else {
+      trimState.end = Math.min(trimState.duration, Math.max(trimState.start + minGap, parsed));
+    }
+    cancelTrimInlineEdit();
+    updateTrimmerVisuals();
+    updateFormatDynamicSizes();
+    scheduleWindowHeightSync(false);
+  }
+
+  function bindTrimPillEditor(which, pillBtn, inp) {
+    if (!pillBtn || !inp) return;
+    pillBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      startTrimInlineEdit(which);
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        commitTrimInlineEdit(which);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelTrimInlineEdit();
+      }
+    });
+    inp.addEventListener('blur', () => {
+      if (trimState.editing === which) {
+        commitTrimInlineEdit(which);
+      }
+    });
+  }
+  bindTrimPillEditor('start', el.trimPillStart, el.trimInputStart);
+  bindTrimPillEditor('end', el.trimPillEnd, el.trimInputEnd);
+
+  function bindTrimHandle(which, handleEl) {
+    if (!handleEl) return;
+    handleEl.addEventListener('pointerdown', (e) => {
+      if (trimState.duration <= 0) return;
+      if (e.detail >= 2) return; // Allow double-click on track to select chapter cleanly
+      e.preventDefault();
+      e.stopPropagation();
+      cancelTrimInlineEdit();
+      hideTrimTooltip();
+      trimState.dragging = which;
+      handleEl.classList.add('dragging');
+      if (el.trimStage) el.trimStage.classList.add('is-dragging');
+      try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+
+    handleEl.addEventListener('pointermove', (e) => {
+      if (trimState.dragging !== which || trimState.duration <= 0 || !el.trimTrackRail) return;
+      const rect = el.trimTrackRail.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const rawSec = ratio * trimState.duration;
+      const snapped = snapTrimTime(rawSec, e.altKey);
+      const minGap = Math.min(1, trimState.duration);
+
+      if (which === 'start') {
+        trimState.start = Math.max(0, Math.min(trimState.end - minGap, snapped.value));
+      } else {
+        trimState.end = Math.min(trimState.duration, Math.max(trimState.start + minGap, snapped.value));
+      }
+
+      flashSnapGuide(snapped.snapped ? snapped.snapSec : null, handleEl);
+      updateTrimmerVisuals();
+      updateFormatDynamicSizes();
+    });
+
+    const endDrag = (e) => {
+      if (trimState.dragging !== which) return;
+      trimState.dragging = null;
+      handleEl.classList.remove('dragging', 'snapped');
+      if (el.trimStage) el.trimStage.classList.remove('is-dragging');
+      if (el.trimSnapGuide) el.trimSnapGuide.classList.add('hidden');
+      try { handleEl.releasePointerCapture(e.pointerId); } catch (_) {}
+      scheduleWindowHeightSync(false);
+    };
+    handleEl.addEventListener('pointerup', endDrag);
+    handleEl.addEventListener('pointercancel', endDrag);
+
+    handleEl.addEventListener('keydown', (e) => {
+      if (trimState.duration <= 0) return;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        const step = e.shiftKey ? 5 : 1;
+        const delta = e.key === 'ArrowRight' ? step : -step;
+        const minGap = Math.min(1, trimState.duration);
+        if (which === 'start') {
+          trimState.start = Math.max(0, Math.min(trimState.end - minGap, trimState.start + delta));
+        } else {
+          trimState.end = Math.min(trimState.duration, Math.max(trimState.start + minGap, trimState.end + delta));
+        }
+        updateTrimmerVisuals();
+        updateFormatDynamicSizes();
+      }
+    });
+  }
+  bindTrimHandle('start', el.trimHandleStart);
+  bindTrimHandle('end', el.trimHandleEnd);
+
+  if (el.trimTrackWrap) {
+    el.trimTrackWrap.addEventListener('click', (e) => {
+      if (trimState.duration <= 0 || !el.trimTrackRail) return;
+      if (e.detail >= 2) return;
+      if (e.target.closest('.trim-handle') || e.target.closest('.trim-sb-seg') || e.target.closest('.trim-sb-poi')) {
+        return;
+      }
+      const rect = el.trimTrackRail.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const snapped = snapTrimTime(ratio * trimState.duration, e.altKey);
+      const targetSec = snapped.value;
+      const distStart = Math.abs(targetSec - trimState.start);
+      const distEnd = Math.abs(targetSec - trimState.end);
+      const minGap = Math.min(1, trimState.duration);
+
+      if (distStart <= distEnd) {
+        trimState.start = Math.max(0, Math.min(trimState.end - minGap, targetSec));
+      } else {
+        trimState.end = Math.min(trimState.duration, Math.max(trimState.start + minGap, targetSec));
+      }
+      updateTrimmerVisuals();
+      updateFormatDynamicSizes();
+      scheduleWindowHeightSync(false);
+    });
+
+    el.trimTrackWrap.addEventListener('dblclick', (e) => {
+      if (trimState.duration <= 0 || !el.trimTrackRail || !trimState.chapters.length) return;
+      if (e.target.closest('.trim-sb-seg') || e.target.closest('.trim-sb-poi')) return;
+      const rect = el.trimTrackRail.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const clickSec = ratio * trimState.duration;
+      const ch = trimState.chapters.find((c) => clickSec >= c.start_time && clickSec <= c.end_time);
+      if (!ch) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const dur = trimState.duration;
+      const s = Math.max(0, Math.min(dur, Number(ch.start_time) || 0));
+      const en = Math.max(s + Math.min(1, dur), Math.min(dur, Number(ch.end_time) || dur));
+      trimState.start = s;
+      trimState.end = en;
+      updateTrimmerVisuals();
+      updateFormatDynamicSizes();
+      scheduleWindowHeightSync(false);
+    });
+  }
+
+  if (el.btnTrimSbToggle) {
+    el.btnTrimSbToggle.addEventListener('click', () => {
+      const cuttable = trimState.sbSegments.filter((s) => s.cuttable);
+      if (!cuttable.length) return;
+      const anyActive = trimState.sbCutIds.size > 0;
+      if (anyActive) {
+        trimState.sbCutIds.clear();
+      } else {
+        cuttable.forEach((s) => trimState.sbCutIds.add(s.id));
+      }
+      renderTrimSponsorBlock();
+      updateTrimmerVisuals();
+      updateFormatDynamicSizes();
+    });
+  }
+
+  if (el.btnTrimReset) {
+    el.btnTrimReset.addEventListener('click', () => {
+      if (trimState.duration <= 0) return;
+      trimState.start = 0;
+      trimState.end = trimState.duration;
+      trimState.sbCutIds.clear();
+      renderTrimSponsorBlock();
+      updateTrimmerVisuals();
+      updateFormatDynamicSizes();
+      scheduleWindowHeightSync(false);
+    });
+  }
+
+  function getActiveTrimOpts(optMeta) {
+    if (trimState.duration <= 0) return null;
+    if (optMeta && optMeta.type === 'thumbnail') return null;
+    const cuts = getActiveCutSegmentsInBounds();
+    const modified = isTrimRangeModified();
+    if (!modified && cuts.length === 0) return null;
+
+    const kept = computeClientKeptDuration();
+    if (kept <= 0.15) {
+      showToast('Вырезан весь отрезок — нечего сохранять', 'err', 3000);
+      return false;
+    }
+    return {
+      start: Number(trimState.start.toFixed(3)),
+      end: Number(trimState.end.toFixed(3)),
+      cut_segments: cuts,
+    };
+  }
+
+  function updateFormatDynamicSizes() {
+    if (!el.formatOptionsContainer) return;
+    const dur = trimState.duration;
+    const ratio = dur > 0 ? Math.max(0.01, Math.min(1, computeClientKeptDuration() / dur)) : 1;
+    const scaled = ratio < 0.995;
+
+    el.formatOptionsContainer.querySelectorAll('[data-base-bytes]').forEach((node) => {
+      const baseBytes = Number(node.getAttribute('data-base-bytes')) || 0;
+      const origText = node.getAttribute('data-orig-size') || '';
+      const bracketed = node.getAttribute('data-bracketed') === '1';
+      if (baseBytes <= 0 || !origText) return;
+      if (!scaled) {
+        node.textContent = bracketed ? `[${origText}]` : origText;
+      } else {
+        const est = formatBytesRu(baseBytes * ratio);
+        node.textContent = bracketed ? `[~${est}]` : `~${est}`;
+      }
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // Screen 3: Format Selection (with Compact Horizontal Rare Formats)
   // --------------------------------------------------------------------------
   async function loadFormatThumbnail(url, isSquare, durationStr) {
     if (!el.mediaThumbBox || !el.mediaCardThumb) return;
@@ -983,7 +2105,51 @@
     }
   }
 
+  function isPrimaryVideoOption(opt, idxInList, allVOpts) {
+    if (opt.is_recommended) return true;
+    const h = Number(opt.height) || 0;
+    if (h >= 720) return true;
+    // Always keep at least the first video option as a primary row if all resolutions are < 720p
+    if (idxInList === 0 && !allVOpts.some((v) => v.is_recommended || (Number(v.height) || 0) >= 720)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isPrimaryAudioOption(opt) {
+    if (opt.is_recommended) return true;
+    const tf = String((opt.extra && opt.extra.target_format) || '').toLowerCase();
+    if (tf === 'opus' || tf === 'mp3') return true;
+    if (opt.extra && Array.isArray(opt.extra.mp3_variants) && opt.extra.mp3_variants.length > 0) return true;
+    return false;
+  }
+
+  function getCompactChipDisplayName(opt, section) {
+    if (section === 'video') {
+      if (opt.height) {
+        const fpsPart = opt.fps && Number(opt.fps) >= 50 ? `${Math.round(opt.fps)}` : '';
+        return `${opt.height}p${fpsPart ? ` ${fpsPart}fps` : ''}`;
+      }
+      return opt.label;
+    }
+    if (section === 'audio') {
+      const tf = String((opt.extra && opt.extra.target_format) || '').toUpperCase();
+      if (tf === 'M4A' || tf === 'AAC') return 'M4A';
+      if (tf === 'WAV') return 'WAV';
+      if (tf === 'FLAC') return 'FLAC';
+      if (tf) return tf;
+      return opt.label.replace(/^[^→]+→\s*/, '');
+    }
+    if (section === 'thumbnail') {
+      const m = String(opt.label || '').match(/\(([^)]+)\)/);
+      if (m && m[1]) return m[1].replace(/\s*—\s*/g, ' • ');
+      return opt.label;
+    }
+    return opt.label;
+  }
+
   function renderFormatSelection(summary) {
+    appState.currentSummary = summary;
     el.mediaCardTitle.textContent = summary.title || 'Без названия';
     el.mediaCardMeta.textContent = `Автор: ${summary.author || 'Неизвестен'} │ Длительность: ${summary.duration_str || '00:00'}`;
     const isMusic =
@@ -991,6 +2157,8 @@
       summary.media_type === 'track' ||
       summary.media_type === 'audio';
     loadFormatThumbnail(summary.thumbnail_url || '', isMusic, summary.duration_str || '');
+    initTrimmerForSummary(summary);
+
     el.formatOptionsContainer.innerHTML = '';
     appState.optionsMap = {};
 
@@ -999,35 +2167,79 @@
     const vOpts = summary.video_options || [];
     if (vOpts.length > 0) {
       const grp = createFormatGroup('Видео:');
-      vOpts.forEach((opt) => {
+      const primaryV = [];
+      const rareV = [];
+      vOpts.forEach((opt, i) => {
+        if (isPrimaryVideoOption(opt, i, vOpts)) primaryV.push(opt);
+        else rareV.push(opt);
+      });
+
+      primaryV.forEach((opt) => {
         if (opt.is_recommended) recIdx = idx;
         appState.optionsMap[idx] = opt;
         grp.appendChild(createFormatRow(idx, opt));
         idx++;
       });
+
+      if (rareV.length >= 2) {
+        const compactRow = createCompactFormatRow(idx, rareV, 'Другие:', 'video');
+        grp.appendChild(compactRow);
+        idx++;
+      } else {
+        rareV.forEach((opt) => {
+          appState.optionsMap[idx] = opt;
+          grp.appendChild(createFormatRow(idx, opt));
+          idx++;
+        });
+      }
       el.formatOptionsContainer.appendChild(grp);
     }
 
     const aOpts = summary.audio_menu_options || summary.audio_options || [];
     if (aOpts.length > 0) {
       const grp = createFormatGroup('Аудио:');
+      const primaryA = [];
+      const rareA = [];
       aOpts.forEach((opt) => {
+        if (isPrimaryAudioOption(opt)) primaryA.push(opt);
+        else rareA.push(opt);
+      });
+
+      primaryA.forEach((opt) => {
         if (opt.is_recommended && !vOpts.some((v) => v.is_recommended)) recIdx = idx;
         appState.optionsMap[idx] = opt;
         grp.appendChild(createFormatRow(idx, opt));
         idx++;
       });
+
+      if (rareA.length >= 2) {
+        const srcCodec = (rareA[0].extra && rareA[0].extra.source_codec) || 'Opus';
+        const compactRow = createCompactFormatRow(idx, rareA, `${srcCodec} →`, 'audio');
+        grp.appendChild(compactRow);
+        idx++;
+      } else {
+        rareA.forEach((opt) => {
+          appState.optionsMap[idx] = opt;
+          grp.appendChild(createFormatRow(idx, opt));
+          idx++;
+        });
+      }
       el.formatOptionsContainer.appendChild(grp);
     }
 
     const tOpts = summary.thumbnail_options || [];
     if (tOpts.length > 0) {
       const grp = createFormatGroup('Превью / Обложки:');
-      tOpts.forEach((opt) => {
-        appState.optionsMap[idx] = opt;
-        grp.appendChild(createFormatRow(idx, opt));
+      if (tOpts.length >= 2) {
+        grp.appendChild(createCompactFormatRow(idx, tOpts, 'Обложка:', 'thumbnail'));
         idx++;
-      });
+      } else {
+        tOpts.forEach((opt) => {
+          appState.optionsMap[idx] = opt;
+          grp.appendChild(createFormatRow(idx, opt));
+          idx++;
+        });
+      }
       el.formatOptionsContainer.appendChild(grp);
     }
 
@@ -1037,6 +2249,7 @@
     el.formatPromptRange.textContent = `[1-${total}, Enter для #${recIdx}, 0 для отмены]`;
     el.formatChoiceInput.value = '';
     highlightSelectedRow(recIdx);
+    updateFormatDynamicSizes();
   }
 
   function createFormatGroup(title) {
@@ -1078,7 +2291,7 @@
           setRowActiveMp3Variant(row, opt, variant.key);
           appState.selectedOptionIdx = idx;
           highlightSelectedRow(idx);
-          requestStartDownload(variant.id, variant.label);
+          requestStartDownload(variant.id, variant.label, opt);
         });
         cellsWrap.appendChild(cell);
       });
@@ -1086,10 +2299,16 @@
     }
 
     const initSizeStr = (opt._activeVariant && opt._activeVariant.filesize_str) || opt.filesize_str;
+    const initBytes = (opt._activeVariant && Number(opt._activeVariant.filesize_bytes)) || Number(opt.filesize_bytes) || 0;
     if (initSizeStr && initSizeStr !== 'Размер не указан') {
       szEl = document.createElement('span');
       szEl.className = 'format-row-size';
       szEl.textContent = `[${initSizeStr}]`;
+      if (opt.type !== 'thumbnail' && initBytes > 0) {
+        szEl.setAttribute('data-base-bytes', String(initBytes));
+        szEl.setAttribute('data-orig-size', initSizeStr);
+        szEl.setAttribute('data-bracketed', '1');
+      }
       row.appendChild(szEl);
     }
     if (opt.is_recommended) {
@@ -1100,6 +2319,90 @@
     }
     row.addEventListener('click', () => chooseFormatIndex(idx));
     return row;
+  }
+
+  function createCompactFormatRow(idx, opts, prefixText, section) {
+    const groupMeta = {
+      _isCompactGroup: true,
+      _chips: opts,
+      _activeChipIdx: 0,
+      id: opts[0].id,
+      label: opts[0].label,
+      type: opts[0].type,
+    };
+    appState.optionsMap[idx] = groupMeta;
+
+    const row = document.createElement('div');
+    row.className = 'format-row format-row-compact';
+    row.setAttribute('data-idx', idx);
+    row.innerHTML = `<span class="format-row-num">  ${idx}.</span><span class="format-row-label"></span>`;
+    const labelEl = row.querySelector('.format-row-label');
+
+    if (prefixText) {
+      const pref = document.createElement('span');
+      pref.className = 'format-compact-prefix';
+      pref.textContent = prefixText;
+      labelEl.appendChild(pref);
+    }
+
+    const chipsWrap = document.createElement('span');
+    chipsWrap.className = 'format-chips-wrap';
+
+    opts.forEach((opt, chipIdx) => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'format-chip' + (chipIdx === 0 ? ' active' : '');
+      chip.setAttribute('data-chip-idx', String(chipIdx));
+      chip.title = opt.filesize_str && opt.filesize_str !== 'Размер не указан'
+        ? `${opt.label} [${opt.filesize_str}]`
+        : opt.label;
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'format-chip-name';
+      nameEl.textContent = getCompactChipDisplayName(opt, section);
+      chip.appendChild(nameEl);
+
+      if (opt.filesize_str && opt.filesize_str !== 'Размер не указан') {
+        const sizeEl = document.createElement('span');
+        sizeEl.className = 'format-chip-size';
+        sizeEl.textContent = opt.filesize_str;
+        const b = Number(opt.filesize_bytes) || 0;
+        if (opt.type !== 'thumbnail' && b > 0) {
+          sizeEl.setAttribute('data-base-bytes', String(b));
+          sizeEl.setAttribute('data-orig-size', opt.filesize_str);
+          sizeEl.setAttribute('data-bracketed', '0');
+        }
+        chip.appendChild(sizeEl);
+      }
+
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setRowActiveCompactChip(row, groupMeta, chipIdx);
+        appState.selectedOptionIdx = idx;
+        highlightSelectedRow(idx);
+        requestStartDownload(opt.id, opt.label, opt);
+      });
+      chipsWrap.appendChild(chip);
+    });
+
+    labelEl.appendChild(chipsWrap);
+    row.addEventListener('click', () => chooseFormatIndex(idx));
+    return row;
+  }
+
+  function setRowActiveCompactChip(row, groupMeta, chipIdx) {
+    if (!groupMeta || !Array.isArray(groupMeta._chips) || !groupMeta._chips.length) return;
+    const clamped = ((chipIdx % groupMeta._chips.length) + groupMeta._chips.length) % groupMeta._chips.length;
+    const chosen = groupMeta._chips[clamped];
+    groupMeta._activeChipIdx = clamped;
+    groupMeta.id = chosen.id;
+    groupMeta.label = chosen.label;
+    groupMeta.type = chosen.type;
+    if (row) {
+      row.querySelectorAll('.format-chip').forEach((c) => {
+        c.classList.toggle('active', Number(c.getAttribute('data-chip-idx')) === clamped);
+      });
+    }
   }
 
   function setRowActiveMp3Variant(row, opt, variantKey) {
@@ -1116,21 +2419,35 @@
       });
       const szEl = row.querySelector('.format-row-size');
       if (szEl && found.filesize_str && found.filesize_str !== 'Размер не указан') {
+        const b = Number(found.filesize_bytes) || 0;
+        if (b > 0) {
+          szEl.setAttribute('data-base-bytes', String(b));
+          szEl.setAttribute('data-orig-size', found.filesize_str);
+          szEl.setAttribute('data-bracketed', '1');
+        }
         szEl.textContent = `[${found.filesize_str}]`;
+        updateFormatDynamicSizes();
       }
     }
   }
 
-  function stepSelectedMp3Variant(delta) {
+  function stepSelectedRowChip(delta) {
     const opt = appState.optionsMap[appState.selectedOptionIdx];
-    if (!opt || !opt.extra || !Array.isArray(opt.extra.mp3_variants)) return false;
-    const variants = opt.extra.mp3_variants;
-    const curKey = (opt._activeVariant && opt._activeVariant.key) || opt.extra.active_variant || variants[0].key;
-    const curIdx = variants.findIndex((v) => v.key === curKey);
-    const nextIdx = (curIdx + delta + variants.length) % variants.length;
+    if (!opt) return false;
     const row = document.querySelector(`.format-row[data-idx="${appState.selectedOptionIdx}"]`);
-    setRowActiveMp3Variant(row, opt, variants[nextIdx].key);
-    return true;
+    if (opt._isCompactGroup && Array.isArray(opt._chips) && opt._chips.length > 1) {
+      setRowActiveCompactChip(row, opt, (opt._activeChipIdx || 0) + delta);
+      return true;
+    }
+    if (opt.extra && Array.isArray(opt.extra.mp3_variants) && opt.extra.mp3_variants.length > 1) {
+      const variants = opt.extra.mp3_variants;
+      const curKey = (opt._activeVariant && opt._activeVariant.key) || opt.extra.active_variant || variants[0].key;
+      const curIdx = variants.findIndex((v) => v.key === curKey);
+      const nextIdx = (curIdx + delta + variants.length) % variants.length;
+      setRowActiveMp3Variant(row, opt, variants[nextIdx].key);
+      return true;
+    }
+    return false;
   }
 
   function highlightSelectedRow(idx) {
@@ -1145,9 +2462,14 @@
     if (idx === 0) { showScreen(el.screenInput); return; }
     const opt = appState.optionsMap[idx];
     if (opt) {
+      if (opt._isCompactGroup && Array.isArray(opt._chips)) {
+        const chosen = opt._chips[opt._activeChipIdx || 0] || opt._chips[0];
+        if (chosen) requestStartDownload(chosen.id, chosen.label, chosen);
+        return;
+      }
       const chosenId = (opt._activeVariant && opt._activeVariant.id) || opt.id;
       const chosenLabel = (opt._activeVariant && opt._activeVariant.label) || opt.label;
-      requestStartDownload(chosenId, chosenLabel);
+      requestStartDownload(chosenId, chosenLabel, opt);
     }
   }
 
@@ -1179,35 +2501,51 @@
         highlightSelectedRow(appState.selectedOptionIdx);
       }
     } else if (e.key === 'ArrowLeft' && !el.formatChoiceInput.value) {
-      if (stepSelectedMp3Variant(-1)) e.preventDefault();
+      if (stepSelectedRowChip(-1)) e.preventDefault();
     } else if (e.key === 'ArrowRight' && !el.formatChoiceInput.value) {
-      if (stepSelectedMp3Variant(1)) e.preventDefault();
+      if (stepSelectedRowChip(1)) e.preventDefault();
     }
   });
 
   // --------------------------------------------------------------------------
   // Screen 4: Download Execution & Active Download Guard
   // --------------------------------------------------------------------------
-  function requestStartDownload(formatId, formatLabel) {
+  function requestStartDownload(formatId, formatLabel, optMeta = null) {
+    const trimOpts = getActiveTrimOpts(optMeta);
+    if (trimOpts === false) return; // 100% cut validation error already surfaced
     if (appState.isDownloading) {
       showConfirmModal(
         'Сейчас уже идет активная загрузка. Отменить текущую и начать новую?',
-        () => executeDownload(formatId, formatLabel),
+        () => executeDownload(formatId, formatLabel, trimOpts),
         () => showScreen(el.screenDownloading)
       );
       return;
     }
-    executeDownload(formatId, formatLabel);
+    executeDownload(formatId, formatLabel, trimOpts);
   }
 
-  async function executeDownload(formatId, formatLabel) {
-    el.downloadingFormatLabel.textContent = formatLabel || 'Формат';
+  async function executeDownload(formatId, formatLabel, trimOpts = null) {
+    let displayLabel = formatLabel || 'Формат';
+    if (trimOpts) {
+      const parts = [];
+      const forceHrs = trimState.duration >= 3600;
+      if (trimOpts.start > 0.25 || (trimState.duration - trimOpts.end) > 0.25) {
+        parts.push(`${formatTrimTime(trimOpts.start, forceHrs)}–${formatTrimTime(trimOpts.end, forceHrs)}`);
+      }
+      if (Array.isArray(trimOpts.cut_segments) && trimOpts.cut_segments.length > 0) {
+        parts.push(`-SB:${trimOpts.cut_segments.length}`);
+      }
+      if (parts.length > 0) displayLabel = `${displayLabel} [${parts.join(' | ')}]`;
+    }
+    el.downloadingFormatLabel.textContent = displayLabel;
     resetProgressBar();
     appState.isDownloading = true;
     showScreen(el.screenDownloading);
 
     try {
-      const res = await window.pywebview.api.start_download(formatId);
+      const res = trimOpts
+        ? await window.pywebview.api.start_download(formatId, trimOpts)
+        : await window.pywebview.api.start_download(formatId);
       if (!res || !res.success) {
         appState.isDownloading = false;
         showError((res && res.error) || 'Не удалось начать загрузку');
@@ -1764,15 +3102,16 @@
     appState.proxyStateCache = s;
     if (s.filter_presets) appState.proxyFilterPresets = s.filter_presets;
 
+    const hasAnyNodes = s.has_any_nodes !== undefined ? s.has_any_nodes : s.has_nodes;
     if (!s.enabled) {
       el.proxyStatusProcess.textContent = '[Отключен]';
       el.proxyStatusProcess.className = 'dim-text';
-    } else if (!s.has_nodes) {
+    } else if (!hasAnyNodes) {
       el.proxyStatusProcess.textContent = '[NO NODES]';
       el.proxyStatusProcess.className = 'yellow-text';
     } else if (s.is_running) {
-      el.proxyStatusProcess.textContent = '[Активен]';
-      el.proxyStatusProcess.className = 'green-text';
+      el.proxyStatusProcess.textContent = s.has_nodes ? '[Активен]' : '[Только 10808]';
+      el.proxyStatusProcess.className = s.has_nodes ? 'green-text' : 'yellow-text';
     } else {
       el.proxyStatusProcess.textContent = '[Остановлен]';
       el.proxyStatusProcess.className = 'dim-text';
@@ -1943,27 +3282,38 @@
     renderProxyUI(await window.pywebview.api.toggle_direct_service('youtube_music'));
   });
 
-  async function triggerManualProxySync(profileId = null) {
-    el.proxySyncIndicator.textContent = '[~] Запуск быстрого обновления пула прокси (без обрыва портов)...';
+  async function triggerManualProxySync(profileId = null, profileName = '') {
+    appState.syncingProfileLabel = profileName || '';
+    const pTag = appState.syncingProfileLabel ? `«${appState.syncingProfileLabel}» · ` : '';
+    el.proxySyncIndicator.textContent = `[~] ${pTag}Запуск обновления пула прокси (без обрыва портов)...`;
     el.proxySyncIndicator.className = 'sync-banner yellow-text';
     el.rowPxCancelSync.classList.remove('hidden');
     const r = await window.pywebview.api.start_proxy_sync(profileId);
     if (!r || !r.success) {
+      appState.syncingProfileLabel = '';
       el.proxySyncIndicator.classList.add('hidden');
       el.rowPxCancelSync.classList.add('hidden');
       showToast((r && r.error) || 'Ошибка запуска синхронизации', 'err');
     }
   }
 
-  document.getElementById('row-px-sync').addEventListener('click', () => triggerManualProxySync(null));
+  document.getElementById('row-px-sync').addEventListener('click', () => triggerManualProxySync(null, ''));
   document.getElementById('row-px-cancel-sync').addEventListener('click', async () => {
     const r = await window.pywebview.api.cancel_proxy_sync();
     if (r.state) renderProxyUI(r.state);
     showToast('Синхронизация отменена', 'info');
   });
-  document.getElementById('row-px-custom').addEventListener('click', () => showScreen(el.screenSettingsCustomProxies));
+  document.getElementById('row-px-custom').addEventListener('click', () => {
+    appState.editingCustomProfileId = null;
+    appState.editingCustomProfileName = (appState.proxyStateCache && appState.proxyStateCache.active_profile_name) || '';
+    showScreen(el.screenSettingsCustomProxies);
+  });
   const rowPxFilters = document.getElementById('row-px-filters');
-  if (rowPxFilters) rowPxFilters.addEventListener('click', () => showScreen(el.screenSettingsProxyFilters));
+  if (rowPxFilters) rowPxFilters.addEventListener('click', () => {
+    appState.editingFiltersProfileId = null;
+    appState.editingFiltersProfileName = (appState.proxyStateCache && appState.proxyStateCache.active_profile_name) || '';
+    showScreen(el.screenSettingsProxyFilters);
+  });
   document.getElementById('row-px-shared').addEventListener('click', async () => {
     const r = await window.pywebview.api.toggle_shared_proxy_port();
     if (r.state) renderProxyUI(r.state);
@@ -2009,21 +3359,23 @@
 
   window.onProxySyncProgress = function (d) {
     el.proxySyncIndicator.className = 'sync-banner yellow-text';
+    const pTag = appState.syncingProfileLabel ? `«${appState.syncingProfileLabel}» · ` : '';
     if (d.stage === 'fetching') {
-      el.proxySyncIndicator.textContent = '[~] Загрузка подписки...';
+      el.proxySyncIndicator.textContent = `[~] ${pTag}Загрузка подписки...`;
     } else if (d.stage === 'tcp') {
-      el.proxySyncIndicator.textContent = `[~] TCP пре-фильтр: [${d.current}/${d.total}], живых: ${d.working}`;
+      el.proxySyncIndicator.textContent = `[~] ${pTag}TCP пре-фильтр: [${d.current}/${d.total}], живых: ${d.working}`;
     } else if (d.stage === 'filters') {
-      el.proxySyncIndicator.textContent = `[~] GeoIP и фильтры YTM: [${d.current}/${d.total}]`;
+      el.proxySyncIndicator.textContent = `[~] ${pTag}GeoIP и фильтры YTM: [${d.current}/${d.total}]`;
     } else if (d.stage === 'egress') {
-      el.proxySyncIndicator.textContent = `[~] Проверка стран выхода (GeoIP): [${d.current}/${d.total}]`;
+      el.proxySyncIndicator.textContent = `[~] ${pTag}Проверка стран выхода (GeoIP): [${d.current}/${d.total}]`;
     } else if (d.stage === 'speed') {
-      el.proxySyncIndicator.textContent = `[~] Замер скорости CDN (МБ/с): [${d.current}/${d.total}]`;
+      el.proxySyncIndicator.textContent = `[~] ${pTag}Замер скорости CDN (МБ/с): [${d.current}/${d.total}]`;
     } else {
-      el.proxySyncIndicator.textContent = `[~] Пинг YT/YTM: [${d.current}/${d.total}], рабочих: ${d.working}`;
+      el.proxySyncIndicator.textContent = `[~] ${pTag}Пинг YT/YTM: [${d.current}/${d.total}], рабочих: ${d.working}`;
     }
   };
   window.onProxySyncComplete = function (res, state) {
+    appState.syncingProfileLabel = '';
     el.proxySyncIndicator.classList.add('hidden');
     el.rowPxCancelSync.classList.add('hidden');
     if (state) {
@@ -2125,12 +3477,18 @@
     updateToggleBtn(el.btnPxfYtmBrowse, !!f.check_ytm_browse);
 
     if (pxState && el.pxfActiveNode) {
-      const profName = pxState.active_profile_name || 'Основной';
-      if (pxState.is_running && pxState.has_nodes) {
-        el.pxfActiveNode.textContent = `[${profName}] ${pxState.country || '?'} (${pxState.node_tag || '-'})`;
+      const targetProfName = appState.editingFiltersProfileName || pxState.active_profile_name || 'Основной';
+      const isEditingNonActive = Boolean(
+        appState.editingFiltersProfileId && appState.editingFiltersProfileId !== pxState.active_profile_id
+      );
+      if (isEditingNonActive) {
+        el.pxfActiveNode.textContent = `[${targetProfName}] (настройка фильтров профиля)`;
+        el.pxfActiveNode.className = 'cyan-text';
+      } else if (pxState.is_running && pxState.has_nodes) {
+        el.pxfActiveNode.textContent = `[${targetProfName}] ${pxState.country || '?'} (${pxState.node_tag || '-'})`;
         el.pxfActiveNode.className = 'green-text';
       } else {
-        el.pxfActiveNode.textContent = `[${profName}] ${pxState.has_nodes ? 'Остановлен' : 'Нет рабочих нод'}`;
+        el.pxfActiveNode.textContent = `[${targetProfName}] ${pxState.has_nodes ? 'Остановлен' : 'Нет рабочих нод'}`;
         el.pxfActiveNode.className = 'dim-text';
       }
       if (el.btnPxfTestShared) {
@@ -2151,7 +3509,8 @@
   async function loadProxyFiltersState() {
     clearProxyFilterBadges();
     try {
-      const r = await window.pywebview.api.get_proxy_filters();
+      const pid = appState.editingFiltersProfileId || null;
+      const r = await window.pywebview.api.get_proxy_filters(pid);
       if (r) {
         if (r.presets) appState.proxyFilterPresets = r.presets;
         renderProxyFiltersUI(r.filters, r.state);
@@ -2161,7 +3520,8 @@
   }
 
   async function toggleProxyFilterKey(key) {
-    const r = await window.pywebview.api.toggle_proxy_filter(key);
+    const pid = appState.editingFiltersProfileId || null;
+    const r = await window.pywebview.api.toggle_proxy_filter(key, pid);
     if (r) {
       renderProxyFiltersUI(r.filters, r.state);
       if (r.state) renderProxyUI(r.state);
@@ -2170,7 +3530,8 @@
   }
 
   async function applyProxyFilterPreset(presetKey, label) {
-    const r = await window.pywebview.api.apply_proxy_filter_preset(presetKey);
+    const pid = appState.editingFiltersProfileId || null;
+    const r = await window.pywebview.api.apply_proxy_filter_preset(presetKey, pid);
     if (r) {
       renderProxyFiltersUI(r.filters, r.state);
       if (r.state) renderProxyUI(r.state);
@@ -2243,7 +3604,7 @@
   const rowPxfMaxLat = document.getElementById('row-pxf-max-latency');
   if (rowPxfMaxLat) {
     rowPxfMaxLat.addEventListener('click', async () => {
-      const r = await window.pywebview.api.cycle_proxy_max_latency();
+      const r = await window.pywebview.api.cycle_proxy_max_latency(appState.editingFiltersProfileId || null);
       if (r) {
         renderProxyFiltersUI(r.filters, r.state);
         if (r.state) renderProxyUI(r.state);
@@ -2257,13 +3618,15 @@
   if (el.btnPxfTestShared) el.btnPxfTestShared.addEventListener('click', () => runCurrentNodeFilterTest('shared'));
   if (el.btnPxfSync) {
     el.btnPxfSync.addEventListener('click', () => {
+      const pid = appState.editingFiltersProfileId || null;
+      const pname = appState.editingFiltersProfileName || '';
       showScreen(el.screenSettingsProxy);
-      setTimeout(() => triggerManualProxySync(null), 60);
+      setTimeout(() => triggerManualProxySync(pid, pname), 60);
     });
   }
   if (el.btnPxfReset) {
     el.btnPxfReset.addEventListener('click', async () => {
-      const r = await window.pywebview.api.reset_proxy_filters();
+      const r = await window.pywebview.api.reset_proxy_filters(appState.editingFiltersProfileId || null);
       if (r) {
         clearProxyFilterBadges();
         renderProxyFiltersUI(r.filters, r.state);
@@ -2430,9 +3793,53 @@
       btnSync.title = 'Быстро обновить пул этого профиля';
       btnSync.addEventListener('click', () => {
         showScreen(el.screenSettingsProxy);
-        setTimeout(() => triggerManualProxySync(p.id), 60);
+        setTimeout(() => triggerManualProxySync(p.id, p.name || ''), 60);
       });
       actions.appendChild(btnSync);
+
+      const btnEditSrc = document.createElement('button');
+      btnEditSrc.type = 'button';
+      btnEditSrc.className = 'bracket-btn dim-text';
+      btnEditSrc.textContent = p.source_type === 'custom' ? '[Список]' : '[URL]';
+      btnEditSrc.title = p.source_type === 'custom'
+        ? 'Редактировать свой список прокси этого профиля'
+        : 'Изменить URL подписки этого профиля';
+      btnEditSrc.addEventListener('click', () => {
+        if (p.source_type === 'custom') {
+          appState.editingCustomProfileId = p.id;
+          appState.editingCustomProfileName = p.name || '';
+          openQuickScreen(el.screenSettingsCustomProxies);
+        } else {
+          showTuiPrompt(
+            `URL ПОДПИСКИ — ${p.name || p.id}`,
+            'Введите ссылку на Clash YAML / Base64 подписку:',
+            p.subscription_url || '',
+            false,
+            async (v) => {
+              if (!v) return;
+              const r = await window.pywebview.api.update_proxy_profile(p.id, null, 'url', v, null, null);
+              if (r && r.state) {
+                renderProxyUI(r.state);
+                renderProxyProfilesUI(r.state);
+              }
+              showToast(r && r.success ? `URL обновлён для «${p.name}»` : ((r && r.error) || 'Ошибка'), r && r.success ? 'ok' : 'err');
+            }
+          );
+        }
+      });
+      actions.appendChild(btnEditSrc);
+
+      const btnFilt = document.createElement('button');
+      btnFilt.type = 'button';
+      btnFilt.className = 'bracket-btn dim-text';
+      btnFilt.textContent = '[Фильтры]';
+      btnFilt.title = 'Настроить фильтры отбора нод для этого профиля';
+      btnFilt.addEventListener('click', () => {
+        appState.editingFiltersProfileId = p.id;
+        appState.editingFiltersProfileName = p.name || '';
+        openQuickScreen(el.screenSettingsProxyFilters);
+      });
+      actions.appendChild(btnFilt);
 
       const btnBg = document.createElement('button');
       btnBg.type = 'button';
@@ -2556,9 +3963,15 @@
         if (!name) return;
         const r = await window.pywebview.api.create_proxy_profile(name, 'custom', null, '', 'base');
         if (r && r.success && r.profile_id) {
-          await window.pywebview.api.set_active_proxy_profile(r.profile_id);
-          showToast(`Профиль «${name}» создан и выбран — вставьте ноды`, 'ok');
-          showScreen(el.screenSettingsCustomProxies);
+          if (r.state) {
+            renderProxyUI(r.state);
+            renderProxyProfilesUI(r.state);
+          }
+          // Do NOT switch active 12211 to an empty profile (keeps live sing-box running!)
+          appState.editingCustomProfileId = r.profile_id;
+          appState.editingCustomProfileName = name;
+          showToast(`Профиль «${name}» создан — вставьте ноды и нажмите Сохранить`, 'ok');
+          openQuickScreen(el.screenSettingsCustomProxies);
         } else {
           showToast((r && r.error) || 'Ошибка создания профиля', 'err');
         }
@@ -2577,18 +3990,31 @@
     });
   }
 
-  // Custom Proxies Editor
+  // Custom Proxies Editor (supports editing any specific profile without interrupting live sing-box)
   async function loadCustomProxiesEditor() {
-    const r = await window.pywebview.api.get_custom_proxies();
+    const pid = appState.editingCustomProfileId || null;
+    const pname = appState.editingCustomProfileName
+      || (appState.proxyStateCache && appState.proxyStateCache.active_profile_name)
+      || 'Основной';
+    if (el.customProxiesTitle) {
+      el.customProxiesTitle.textContent = `Свой список прокси — [${pname}]`;
+    }
+    const r = await window.pywebview.api.get_custom_proxies(pid);
     el.customProxiesTextarea.value = (r && r.text) || '';
     el.customProxiesTextarea.focus();
   }
   el.btnCustomPxSave.addEventListener('click', async () => {
-    const r = await window.pywebview.api.save_custom_proxies(el.customProxiesTextarea.value);
+    const pid = appState.editingCustomProfileId || null;
+    const pname = appState.editingCustomProfileName || '';
+    const rawText = el.customProxiesTextarea.value || '';
+    const r = await window.pywebview.api.save_custom_proxies(rawText, pid);
     if (r && r.success) {
-      await window.pywebview.api.set_proxy_source('custom', null);
-      showToast(`Сохранено (${r.compressed_bytes} Б), источник: Свои прокси`, 'ok');
-      goBack();
+      await window.pywebview.api.set_proxy_source('custom', null, pid);
+      showToast(`Сохранено (${r.compressed_bytes} Б), запуск проверки...`, 'ok');
+      showScreen(el.screenSettingsProxy);
+      if (rawText.trim()) {
+        setTimeout(() => triggerManualProxySync(pid, pname), 60);
+      }
     } else {
       showToast((r && r.error) || 'Ошибка сохранения', 'err');
     }
@@ -2603,7 +4029,8 @@
     }
   });
   el.btnCustomPxUrlMode.addEventListener('click', async () => {
-    await window.pywebview.api.set_proxy_source('url', null);
+    const pid = appState.editingCustomProfileId || null;
+    await window.pywebview.api.set_proxy_source('url', null, pid);
     showToast('Источник переключен на URL-подписку', 'ok');
     goBack();
   });
@@ -3534,6 +4961,16 @@
     if (!active) return;
 
     if (e.key === 'Escape') {
+      if (appState.quickFolderInputOpen) {
+        e.preventDefault();
+        closeQuickFolderInput();
+        return;
+      }
+      if (trimState.editing) {
+        e.preventDefault();
+        cancelTrimInlineEdit();
+        return;
+      }
       if (active !== el.screenInput) {
         e.preventDefault();
         goBack();
@@ -3544,6 +4981,38 @@
     if (isTypingInField()) return;
 
     const k = e.key;
+    if (active === el.screenFormat && !(document.activeElement && document.activeElement.classList.contains('trim-handle'))) {
+      if (k === 'ArrowDown') {
+        e.preventDefault();
+        const total = Object.keys(appState.optionsMap).length;
+        if (appState.selectedOptionIdx < total) {
+          appState.selectedOptionIdx++;
+          highlightSelectedRow(appState.selectedOptionIdx);
+        }
+        return;
+      } else if (k === 'ArrowUp') {
+        e.preventDefault();
+        if (appState.selectedOptionIdx > 1) {
+          appState.selectedOptionIdx--;
+          highlightSelectedRow(appState.selectedOptionIdx);
+        }
+        return;
+      } else if (k === 'ArrowLeft') {
+        if (stepSelectedRowChip(-1)) {
+          e.preventDefault();
+          return;
+        }
+      } else if (k === 'ArrowRight') {
+        if (stepSelectedRowChip(1)) {
+          e.preventDefault();
+          return;
+        }
+      } else if (k === 'Enter' && !(document.activeElement && document.activeElement.tagName === 'BUTTON')) {
+        e.preventDefault();
+        chooseFormatIndex(appState.selectedOptionIdx);
+        return;
+      }
+    }
     if (k === '0' && active !== el.screenInput) {
       e.preventDefault();
       goBack();

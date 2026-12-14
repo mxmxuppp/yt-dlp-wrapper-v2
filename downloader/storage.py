@@ -100,7 +100,30 @@ def prepare_staging_area(
     unique_id = task_id or uuid.uuid4().hex[:12]
     folder_name = f"ytdlp_temp_{unique_id}"
 
-    # Сценарий А: на %TEMP% достаточно места
+    same_volume = bool(
+        target_path.drive
+        and temp_root.drive
+        and target_path.drive.lower() == temp_root.drive.lower()
+    )
+
+    # Сценарий 0 (максимальная скорость): если target_dir на ДРУГОМ диске и там хватает места,
+    # ставим скрытый staging прямо на целевом томе, чтобы safe_move был атомарным os.replace за 0 мс
+    # вместо физического копирования сотен мегабайт между дисками.
+    if not same_volume and target_free >= required_bytes:
+        try:
+            staging_dir = target_path / f".{folder_name}"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            _set_windows_hidden_attr(staging_dir)
+            return StorageInfo(
+                staging_dir=staging_dir,
+                is_temp_fallback=False,
+                target_dir=target_path,
+                required_space_bytes=required_bytes,
+            )
+        except Exception:
+            pass
+
+    # Сценарий А: на системном staging-диске (тот же том или fallback) достаточно места
     if temp_free >= required_bytes:
         staging_dir = temp_root / folder_name
         staging_dir.mkdir(parents=True, exist_ok=True)

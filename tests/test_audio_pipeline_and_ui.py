@@ -283,7 +283,7 @@ class TestProgress8020AndUIFormats:
 
         assert "Opus (оригинал • best)" in labels
         assert "Opus → MP3" in labels
-        assert "Opus → AAC (best)" in labels
+        assert "Opus → M4A (best)" in labels
         assert "Opus → WAV (lossless)" in labels
         assert "Opus → FLAC (lossless)" in labels
         assert not any("320 kbps" in lbl for lbl in labels)

@@ -267,7 +267,7 @@ class _PersistentFFmpegWorker:
         if not worker_cmd:
             return False
 
-        creationflags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+        creationflags = (0x08000000 | 0x00004000) if sys.platform == "win32" else 0  # CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
         try:
             proc = subprocess.Popen(
                 worker_cmd,

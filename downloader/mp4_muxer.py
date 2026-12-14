@@ -201,8 +201,20 @@ def remux_mp4(video_path: str | Path, audio_path: str | Path, output_path: str |
 
     try:
         with open(v_path, "rb") as f_v, open(a_path, "rb") as f_a:
-            v_boxes = {b.type: b for b in read_box_headers(f_v)}
-            a_boxes = {b.type: b for b in read_box_headers(f_a)}
+            v_box_list = read_box_headers(f_v)
+            a_box_list = read_box_headers(f_a)
+
+            # Reject fragmented MP4 (DASH fMP4 has moof/sidx or multiple mdat boxes);
+            # remux_mp4 only handles standard non-fragmented single-mdat MP4 containers.
+            if any(b.type in (b"moof", b"styp") for b in v_box_list) or any(b.type in (b"moof", b"styp") for b in a_box_list):
+                logger.debug("Фрагментированный fMP4 обнаружен (moof/styp) — передаём в FFmpeg: %s", v_path.name)
+                return False
+            if sum(1 for b in v_box_list if b.type == b"mdat") != 1 or sum(1 for b in a_box_list if b.type == b"mdat") != 1:
+                logger.debug("Несколько или ноль mdat боксов — передаём в FFmpeg: %s", v_path.name)
+                return False
+
+            v_boxes = {b.type: b for b in v_box_list}
+            a_boxes = {b.type: b for b in a_box_list}
 
             if b"ftyp" not in v_boxes or b"moov" not in v_boxes or b"mdat" not in v_boxes:
                 logger.error("Некорректная структура видео MP4: %s", v_path)
@@ -220,6 +232,9 @@ def remux_mp4(video_path: str | Path, audio_path: str | Path, output_path: str |
             v_mdat = v_boxes[b"mdat"]
             a_mdat = a_boxes[b"mdat"]
             combined_mdat_size = v_mdat.payload_size + a_mdat.payload_size
+            if combined_mdat_size + 8 > 0xFFFFFFFF:
+                logger.debug("Размер mdat > 4 ГБ — передаём в FFmpeg")
+                return False
 
             # Смещения в результирующем файле
             # Результирующий файл: [ftyp] [mdat_header] [v_payload] [a_payload] [moov]
@@ -242,6 +257,10 @@ def remux_mp4(video_path: str | Path, audio_path: str | Path, output_path: str |
             # Парсим moov
             v_sub_boxes = read_box_headers(io_wrap(v_moov_raw), len(v_moov_raw))
             a_sub_boxes = read_box_headers(io_wrap(a_moov_raw), len(a_moov_raw))
+
+            if any(b.type == b"mvex" for b in v_sub_boxes) or any(b.type == b"mvex" for b in a_sub_boxes):
+                logger.debug("Обнаружен mvex бокс (fMP4) — передаём в FFmpeg")
+                return False
 
             # Извлекаем trak
             v_trak_box = next((b for b in v_sub_boxes if b.type == b"trak"), None)

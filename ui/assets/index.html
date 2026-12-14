@@ -14,6 +14,14 @@
         <span id="badge-proxy" class="badge white clickable" title="Настройки прокси [3]">Proxy (OFF)</span>
         <span class="status-sep">  </span>
         <span id="badge-yt" class="badge white clickable" title="CookHook YouTube [2]">YT</span>
+        <div id="quick-folders-bar" class="quick-folders-bar" aria-label="Быстрые папки">
+          <div id="quick-folders-list" class="quick-folders-list"></div>
+          <div id="quick-folder-add-wrap" class="quick-folder-add-wrap hidden">
+            <input type="text" id="quick-folder-input" class="quick-folder-input" spellcheck="false" autocomplete="off" placeholder="C:\Путь\к\папке..." aria-label="Путь к быстрой папке" />
+            <button type="button" id="btn-quick-folder-browse" class="quick-folder-browse-btn" title="Выбрать папку в проводнике" aria-label="Выбрать папку">...</button>
+          </div>
+          <button type="button" id="btn-quick-folder-add" class="quick-folder-add-btn" title="Добавить быструю папку" aria-label="Добавить быструю папку"><span class="qf-add-glyph">+</span></button>
+        </div>
         <span id="toast-banner" class="toast-banner hidden"></span>
       </div>
       <div class="dir-row">
@@ -84,6 +92,43 @@
           <div class="card-text-col">
             <div id="media-card-title" class="card-title">Название медиафайла</div>
             <div id="media-card-meta" class="card-meta dim-text">Автор: Неизвестен │ Длительность: 00:00</div>
+          </div>
+        </div>
+        <div id="media-trimmer" class="media-trimmer hidden">
+          <div class="trim-stage" id="trim-stage">
+            <div class="trim-pills-layer" id="trim-pills-layer">
+              <div class="trim-pill-wrap start" id="trim-pill-start-wrap">
+                <button type="button" id="trim-pill-start" class="trim-pill" title="Кликните, чтобы ввести время начала (MM:SS)">0:00</button>
+                <input type="text" id="trim-input-start" class="trim-pill-input hidden" spellcheck="false" autocomplete="off" aria-label="Время начала" />
+              </div>
+              <div class="trim-pill-wrap end" id="trim-pill-end-wrap">
+                <button type="button" id="trim-pill-end" class="trim-pill" title="Кликните, чтобы ввести время конца (MM:SS)">0:00</button>
+                <input type="text" id="trim-input-end" class="trim-pill-input hidden" spellcheck="false" autocomplete="off" aria-label="Время конца" />
+              </div>
+            </div>
+            <div class="trim-track-wrap" id="trim-track-wrap">
+              <div class="trim-track-rail" id="trim-track-rail">
+                <div class="trim-chapters-layer" id="trim-chapters-layer"></div>
+                <div class="trim-sb-layer" id="trim-sb-layer"></div>
+                <div class="trim-mask trim-mask-left" id="trim-mask-left"></div>
+                <div class="trim-mask trim-mask-right" id="trim-mask-right"></div>
+                <div class="trim-selection-bar" id="trim-selection-bar"></div>
+                <div class="trim-snap-guide hidden" id="trim-snap-guide"></div>
+              </div>
+              <button type="button" id="trim-handle-start" class="trim-handle start" data-handle="start" role="slider" aria-label="Начало отрезка" tabindex="0">
+                <span class="trim-handle-pin"></span>
+              </button>
+              <button type="button" id="trim-handle-end" class="trim-handle end" data-handle="end" role="slider" aria-label="Конец отрезка" tabindex="0">
+                <span class="trim-handle-pin"></span>
+              </button>
+            </div>
+          </div>
+          <div id="trim-meta-bar" class="trim-meta-bar hidden">
+            <span id="trim-range-summary" class="trim-range-summary dim-text"></span>
+            <div class="trim-meta-actions">
+              <button type="button" id="btn-trim-sb-toggle" class="trim-micro-btn hidden" title="Вырезать отмеченные SponsorBlock сегменты"></button>
+              <button type="button" id="btn-trim-reset" class="trim-micro-btn hidden" title="Сбросить отрезок и вырезки">[Сброс]</button>
+            </div>
           </div>
         </div>
       </div>
@@ -444,13 +489,13 @@
 
     <!-- Screen 10b: Custom Proxies Editor -->
     <section id="screen-settings-custom-proxies" class="screen-view">
-      <div class="section-title cyan-text">Редактор своих прокси (хранится сжато в реестре)</div>
+      <div id="custom-proxies-title" class="section-title cyan-text">Редактор своих прокси (хранится сжато в реестре)</div>
       <div class="dim-text" style="margin-bottom: 6px; font-size: 12px;">
         Поддерживаются ссылки vless://, trojan://, vmess://, ss://, hysteria2://, socks5://, http:// и Clash YAML:
       </div>
       <textarea id="custom-proxies-textarea" class="custom-proxies-editor" spellcheck="false" placeholder="Вставьте ссылки прокси по одной на строку..."></textarea>
       <div class="action-row">
-        <button id="btn-custom-px-save" class="bracket-btn cyan">[ Сохранить и выбрать источником ]</button>
+        <button id="btn-custom-px-save" class="bracket-btn cyan">[ Сохранить и обновить ]</button>
         <button id="btn-custom-px-import" class="bracket-btn">[ Импорт из файла... ]</button>
         <button id="btn-custom-px-url-mode" class="bracket-btn">[ Вернуть URL-подписку ]</button>
       </div>
@@ -844,6 +889,8 @@
       </div>
     </div>
   </main>
+
+  <div id="trim-tooltip" class="trim-tooltip hidden" role="tooltip"></div>
 
   <script src="app.js"></script>
 </body>

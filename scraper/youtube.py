@@ -9,6 +9,7 @@ scraper/youtube.py
 
 import re
 import time
+import threading
 from urllib.parse import urlparse, parse_qs
 from typing import Optional, Dict, Any, List
 import requests
@@ -103,8 +104,15 @@ class YouTubeScraper:
         else:
             self.cookie_manager = None
 
+        self._visitor_lock = threading.Lock()
         self._visitor_data: Optional[str] = None
         self._visitor_data_ts: float = 0.0
+
+    def invalidate_visitor_data(self) -> None:
+        """Clears cached visitorData (call on proxy rotation or VISIONOS rejection)."""
+        with self._visitor_lock:
+            self._visitor_data = None
+            self._visitor_data_ts = 0.0
 
     def get_visitor_data(self, session: Optional[requests.Session] = None, proxy_url: Optional[str] = None) -> Optional[str]:
         """
@@ -113,8 +121,9 @@ class YouTubeScraper:
         При ошибке возвращает None (не использует устаревшие жестко закодированные токены).
         """
         now = time.time()
-        if self._visitor_data and (now - self._visitor_data_ts) < 86400:
-            return self._visitor_data
+        with self._visitor_lock:
+            if self._visitor_data and (now - self._visitor_data_ts) < 86400:
+                return self._visitor_data
 
         try:
             res = request_json(
@@ -128,13 +137,15 @@ class YouTubeScraper:
             )
             v = res.get("responseContext", {}).get("visitorData")
             if v and isinstance(v, str):
-                self._visitor_data = v
-                self._visitor_data_ts = now
+                with self._visitor_lock:
+                    self._visitor_data = v
+                    self._visitor_data_ts = now
                 return v
         except Exception:
             pass
 
-        return self._visitor_data
+        with self._visitor_lock:
+            return self._visitor_data
 
 
     # ==========================================
@@ -505,6 +516,10 @@ class YouTubeScraper:
                     pass
 
         if status != "OK":
+            if client_profile == "VISIONOS":
+                # Drop cached visitorData whenever VISIONOS is rejected (bot-check, IP mismatch, UNPLAYABLE).
+                self.invalidate_visitor_data()
+
             reason = playability.get("reason", "Видео недоступно")
             subreason = ""
             error_screen = playability.get("errorScreen", {}).get("playerErrorMessageRenderer", {})
@@ -545,14 +560,20 @@ class YouTubeScraper:
                 or "captcha" in msg_lower
             )
             if is_bot:
-                if client_profile == "VISIONOS":
-                    self._visitor_data = None
-                    self._visitor_data_ts = 0.0
                 raise RateLimitError(f"YouTube требует подтверждение (бот-чек): {full_msg}")
 
-            # 4. Общее требование входа в аккаунт (БЕЗ ложного упоминания возраста)
-            if status in ("UNPLAYABLE", "LOGIN_REQUIRED"):
+            # 4. Требование входа в аккаунт vs недоступность (UNPLAYABLE)
+            is_login_required = (
+                status == "LOGIN_REQUIRED"
+                or any(
+                    tok in msg_lower
+                    for tok in ("sign in", "log in", "login", "private", "members-only", "membership", "premium", "войдите")
+                )
+            )
+            if is_login_required:
                 raise LoginRequiredError(f"Требуется авторизация в YouTube: {full_msg}")
+            elif status == "UNPLAYABLE":
+                raise ContentNotFoundError(f"Видео недоступно: {full_msg}")
             elif status == "LIVE_STREAM_OFFLINE":
                 raise ContentNotFoundError(f"Прямой эфир завершен или еще не начался: {full_msg}")
             else:

@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import ctypes
 from ctypes import wintypes
 import threading
 import logging
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from core.paths import get_project_root
 
@@ -32,10 +33,19 @@ NIF_TIP = 0x00000004
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
 WM_DESTROY = 0x0002
+WM_TIMER = 0x0113
 WM_CLIPBOARDUPDATE = 0x031D
 WM_RBUTTONUP = 0x0205
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
+
+MSGFLT_ALLOW = 1
+_NIM_ADD_MAX_RETRIES = 12
+_NIM_ADD_RETRY_DELAY = 0.5
+_ID_TIMER_WATCHDOG = 1
+_ID_TIMER_RETRY = 2
+_WATCHDOG_INTERVAL_MS = 3500
+_RETRY_INTERVAL_MS = 750
 
 MF_STRING = 0x00000000
 MF_SEPARATOR = 0x00000800
@@ -136,6 +146,21 @@ if sys.platform == "win32":
     user32.AddClipboardFormatListener.restype = wintypes.BOOL
     user32.RemoveClipboardFormatListener.argtypes = [wintypes.HWND]
     user32.RemoveClipboardFormatListener.restype = wintypes.BOOL
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    user32.KillTimer.restype = wintypes.BOOL
+    try:
+        user32.ChangeWindowMessageFilterEx.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p
+        ]
+        user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
+    except AttributeError:
+        pass
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 
@@ -197,6 +222,132 @@ class Win32DaemonTray:
         self._running = False
         self._wndproc_ref = None
         self._clipboard_registered = False
+        self._wm_taskbar_created: int = 0
+        self._icon_added: bool = False
+        self._last_shell_tray_hwnd: int = 0
+        self._retry_attempts_left: int = 0
+        self._nid_lock = threading.Lock()
+
+    def _build_nid(self, hwnd: Any, flags: int) -> NOTIFYICONDATAW:
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = flags
+        if flags & NIF_MESSAGE:
+            nid.uCallbackMessage = WM_TRAYICON
+        if flags & NIF_ICON:
+            nid.hIcon = self._hicon
+        if flags & NIF_TIP:
+            nid.szTip = f"yt-dlp-wrapper ({self.proxy_status})"[:127]
+        return nid
+
+    def _get_shell_tray_hwnd(self) -> int:
+        if sys.platform != "win32":
+            return 0
+        try:
+            return int(user32.FindWindowW("Shell_TrayWnd", None) or 0)
+        except Exception:
+            return 0
+
+    def _add_tray_icon(self, hwnd: Any, force_delete_first: bool = False) -> bool:
+        if not hwnd or sys.platform != "win32":
+            return False
+        with self._nid_lock:
+            if force_delete_first:
+                try:
+                    del_nid = self._build_nid(hwnd, 0)
+                    shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(del_nid))
+                except Exception:
+                    pass
+            if not self._hicon:
+                self._hicon = self._load_icon()
+            nid = self._build_nid(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP)
+            ok = bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+            self._icon_added = ok
+            if ok:
+                shell_hwnd = self._get_shell_tray_hwnd()
+                if shell_hwnd:
+                    self._last_shell_tray_hwnd = shell_hwnd
+            return ok
+
+    def _schedule_retry_timer(self, hwnd: Any, attempts: int = 12) -> None:
+        if not hwnd or sys.platform != "win32":
+            return
+        self._retry_attempts_left = max(self._retry_attempts_left, int(attempts))
+        try:
+            user32.SetTimer(hwnd, _ID_TIMER_RETRY, _RETRY_INTERVAL_MS, None)
+        except Exception:
+            pass
+
+    def _stop_retry_timer(self, hwnd: Any) -> None:
+        self._retry_attempts_left = 0
+        if not hwnd or sys.platform != "win32":
+            return
+        try:
+            user32.KillTimer(hwnd, _ID_TIMER_RETRY)
+        except Exception:
+            pass
+
+    def _check_tray_health(self, hwnd: Any, reason: str = "watchdog") -> bool:
+        """
+        Verifies Shell_TrayWnd and our tray icon presence.
+        Recovers automatically after Explorer restarts or Windhawk taskbar mod toggles
+        even when TaskbarCreated was missed or arrived before the new tray stabilized.
+        """
+        if not hwnd or not self._running or sys.platform != "win32":
+            return False
+
+        shell_hwnd = self._get_shell_tray_hwnd()
+        if not shell_hwnd:
+            # Explorer is mid-restart; wait for Shell_TrayWnd to come back.
+            self._icon_added = False
+            self._last_shell_tray_hwnd = 0
+            return False
+
+        shell_changed = bool(self._last_shell_tray_hwnd and shell_hwnd != self._last_shell_tray_hwnd)
+        if shell_changed or not self._icon_added or not self._last_shell_tray_hwnd:
+            ok = self._add_tray_icon(hwnd, force_delete_first=True)
+            if ok:
+                logger.info("Иконка трея восстановлена (%s, shell_changed=%s).", reason, shell_changed)
+                self._ensure_clipboard_listener(hwnd)
+            return ok
+
+        # Light presence probe: Shell_NotifyIconW(NIM_MODIFY) returns False if tray dropped our icon.
+        with self._nid_lock:
+            nid = self._build_nid(hwnd, NIF_TIP)
+            alive = bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+        if not alive:
+            ok = self._add_tray_icon(hwnd, force_delete_first=True)
+            if ok:
+                logger.info("Иконка трея пропала и восстановлена (%s).", reason)
+                self._ensure_clipboard_listener(hwnd)
+            else:
+                self._icon_added = False
+            return ok
+
+        self._ensure_clipboard_listener(hwnd)
+        return True
+
+    def _add_tray_icon_with_retries(self, hwnd: Any) -> bool:
+        for attempt in range(_NIM_ADD_MAX_RETRIES):
+            if not self._running:
+                return False
+            if self._add_tray_icon(hwnd):
+                if attempt > 0:
+                    logger.info("Иконка трея зарегистрирована с попытки %d.", attempt + 1)
+                return True
+            time.sleep(_NIM_ADD_RETRY_DELAY)
+        logger.warning("Не удалось добавить иконку в трей за %d попыток (подхватит watchdog / TaskbarCreated).", _NIM_ADD_MAX_RETRIES)
+        return False
+
+    def _ensure_clipboard_listener(self, hwnd: Any) -> None:
+        if not hwnd or self._clipboard_registered:
+            return
+        try:
+            self._clipboard_registered = bool(user32.AddClipboardFormatListener(hwnd))
+        except Exception:
+            self._clipboard_registered = False
 
     def _load_icon(self) -> Any:
         ico = get_project_root() / "ico" / "icon.ico"
@@ -207,6 +358,27 @@ class Win32DaemonTray:
         return user32.LoadIconW(None, 32512)
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
+        if self._wm_taskbar_created and msg == self._wm_taskbar_created:
+            logger.info("Получено TaskbarCreated (перезапуск Проводника) — восстановление иконки трея.")
+            self._last_shell_tray_hwnd = 0
+            self._icon_added = False
+            self._add_tray_icon(hwnd, force_delete_first=True)
+            self._ensure_clipboard_listener(hwnd)
+            # Re-verify shortly afterwards in case Windhawk/shell mods re-init the tray
+            self._schedule_retry_timer(hwnd, attempts=8)
+            return 0
+
+        if msg == WM_TIMER:
+            if wparam == _ID_TIMER_WATCHDOG:
+                self._check_tray_health(hwnd, reason="watchdog")
+                return 0
+            if wparam == _ID_TIMER_RETRY:
+                ok = self._check_tray_health(hwnd, reason="retry")
+                self._retry_attempts_left -= 1
+                if (ok and self._retry_attempts_left <= 4) or self._retry_attempts_left <= 0:
+                    self._stop_retry_timer(hwnd)
+                return 0
+
         if msg == WM_CLIPBOARDUPDATE:
             if callable(self.on_clipboard_update):
                 try:
@@ -226,10 +398,18 @@ class Win32DaemonTray:
                         logger.debug("Ошибка открытия UI из трея: %s", e)
                 return 0
             if lparam == WM_RBUTTONUP:
-                self._show_context_menu(hwnd)
+                try:
+                    self._show_context_menu(hwnd)
+                except Exception as e:
+                    logger.debug("Ошибка открытия контекстного меню трея: %s", e)
                 return 0
 
         if msg == WM_DESTROY:
+            try:
+                user32.KillTimer(hwnd, _ID_TIMER_WATCHDOG)
+                user32.KillTimer(hwnd, _ID_TIMER_RETRY)
+            except Exception:
+                pass
             if self._clipboard_registered:
                 try:
                     user32.RemoveClipboardFormatListener(hwnd)
@@ -339,47 +519,94 @@ class Win32DaemonTray:
         wndclass.lpszClassName = class_name
         user32.RegisterClassExW(ctypes.byref(wndclass))
 
-        self._hwnd = user32.CreateWindowExW(
-            0, class_name, "yt-dlp-wrapper-tray", 0,
-            0, 0, 0, 0, 0, 0, wndclass.hInstance, None,
-        )
-
-        # Register event-driven clipboard notifications (0% CPU idle)
         try:
-            self._clipboard_registered = bool(user32.AddClipboardFormatListener(self._hwnd))
+            self._wm_taskbar_created = int(user32.RegisterWindowMessageW("TaskbarCreated") or 0)
         except Exception:
-            self._clipboard_registered = False
+            self._wm_taskbar_created = 0
 
-        self._hicon = self._load_icon()
-        nid = NOTIFYICONDATAW()
-        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-        nid.hWnd = self._hwnd
-        nid.uID = 1
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-        nid.uCallbackMessage = WM_TRAYICON
-        nid.hIcon = self._hicon
-        nid.szTip = f"yt-dlp-wrapper ({self.proxy_status})"[:127]
-
-        shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
         self._running = True
+        while self._running:
+            hwnd = None
+            try:
+                hwnd = user32.CreateWindowExW(
+                    0, class_name, "yt-dlp-wrapper-tray", 0,
+                    0, 0, 0, 0, 0, 0, wndclass.hInstance, None,
+                )
+                if not hwnd:
+                    logger.warning("CreateWindowExW не вернул HWND трея, повтор через 1с...")
+                    time.sleep(1.0)
+                    continue
 
-        msg = wintypes.MSG()
-        while self._running and user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+                self._hwnd = hwnd
+                if self._wm_taskbar_created and hasattr(user32, "ChangeWindowMessageFilterEx"):
+                    try:
+                        user32.ChangeWindowMessageFilterEx(hwnd, self._wm_taskbar_created, MSGFLT_ALLOW, None)
+                    except Exception:
+                        pass
 
-        shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
-        if self._hicon:
-            user32.DestroyIcon(self._hicon)
-        if self._hwnd:
-            user32.DestroyWindow(self._hwnd)
-            self._hwnd = None
+                # Register event-driven clipboard notifications (0% CPU idle)
+                self._clipboard_registered = False
+                self._ensure_clipboard_listener(hwnd)
+
+                self._hicon = self._load_icon()
+                self._add_tray_icon_with_retries(hwnd)
+                try:
+                    user32.SetTimer(hwnd, _ID_TIMER_WATCHDOG, _WATCHDOG_INTERVAL_MS, None)
+                except Exception:
+                    pass
+
+                msg = wintypes.MSG()
+                while self._running:
+                    ret = user32.GetMessageW(ctypes.byref(msg), 0, 0, 0)
+                    if ret <= 0:
+                        if ret < 0:
+                            logger.warning("GetMessageW вернул -1, пересоздаём окно трея.")
+                        break
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            except Exception as e:
+                logger.exception("Сбой цикла Win32DaemonTray: %s", e)
+                if self._running:
+                    time.sleep(1.0)
+            finally:
+                with self._nid_lock:
+                    if hwnd:
+                        try:
+                            nid = self._build_nid(hwnd, 0)
+                            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+                        except Exception:
+                            pass
+                    self._icon_added = False
+                    if self._hicon:
+                        try:
+                            user32.DestroyIcon(self._hicon)
+                        except Exception:
+                            pass
+                        self._hicon = None
+                if hwnd:
+                    if self._clipboard_registered:
+                        try:
+                            user32.RemoveClipboardFormatListener(hwnd)
+                        except Exception:
+                            pass
+                        self._clipboard_registered = False
+                    try:
+                        user32.DestroyWindow(hwnd)
+                    except Exception:
+                        pass
+                    if self._hwnd == hwnd:
+                        self._hwnd = None
+
+            if self._running:
+                logger.warning("Цикл трея прервался при активном демоне — перезапуск через 0.5с.")
+                time.sleep(0.5)
 
     def start(self) -> bool:
         if sys.platform != "win32":
             return False
-        if self._running:
+        if self._thread and self._thread.is_alive() and self._running:
             return True
+        self._running = True
         self._thread = threading.Thread(target=self._run_loop, name="Win32TrayThread", daemon=True)
         self._thread.start()
         return True
@@ -397,14 +624,15 @@ class Win32DaemonTray:
             self.proxy_status = proxy_status
         if cookie_status is not None:
             self.cookie_status = cookie_status
-        if self._hwnd and self._running and sys.platform == "win32":
+        hwnd = self._hwnd
+        if hwnd and self._running and sys.platform == "win32":
             try:
-                nid = NOTIFYICONDATAW()
-                nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-                nid.hWnd = self._hwnd
-                nid.uID = 1
-                nid.uFlags = NIF_TIP
-                nid.szTip = f"yt-dlp-wrapper ({self.proxy_status})"[:127]
-                shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+                with self._nid_lock:
+                    nid = self._build_nid(hwnd, NIF_TIP)
+                    modified = bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+                if not modified:
+                    # Icon was lost (e.g. explorer.exe restarted or initial NIM_ADD raced) — re-add it.
+                    if self._add_tray_icon(hwnd):
+                        logger.info("Иконка трея восстановлена при обновлении статуса.")
             except Exception:
                 pass

@@ -9,6 +9,7 @@ Hedged parallel scraping pipeline strictly for YouTube & YouTube Music.
 
 from __future__ import annotations
 
+import inspect
 import time
 import queue
 import logging
@@ -24,11 +25,11 @@ from .cache import MetadataCache, get_metadata_cache
 
 logger = logging.getLogger("scraper.pipeline")
 
-DEFAULT_OVERALL_SCRAPE_TIMEOUT = 25.0
+DEFAULT_OVERALL_SCRAPE_TIMEOUT = 28.0
 INNERTUBE_INITIAL_PHASE_TIMEOUT = 7.5
 INNERTUBE_RESCUE_PHASE_TIMEOUT = 4.5
-YTDLP_INITIAL_PHASE_TIMEOUT = 10.0
-YTDLP_RESCUE_PHASE_TIMEOUT = 8.0
+YTDLP_INITIAL_PHASE_TIMEOUT = 12.0
+YTDLP_RESCUE_PHASE_TIMEOUT = 9.0
 MAX_CONCURRENT_YTDLP_FALLBACKS = 4
 
 
@@ -188,7 +189,23 @@ class ScraperPipeline:
             try:
                 if local_cancel.is_set() or (cancel_event and cancel_event.is_set()):
                     raise RuntimeError("Запрос отменен")
-                return self.ytdlp_fallback.extract(
+                extract_fn = self.ytdlp_fallback.extract
+                try:
+                    sig_params = inspect.signature(extract_fn).parameters
+                    accepts_deadline = "deadline" in sig_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_deadline = False
+                if accepts_deadline:
+                    return extract_fn(
+                        url,
+                        proxy_url,
+                        extract_flat,
+                        local_cancel,
+                        deadline=phase_deadline,
+                    )
+                return extract_fn(
                     url,
                     proxy_url,
                     extract_flat,
@@ -452,6 +469,8 @@ class ScraperPipeline:
                 break
 
             safe_c = self._rotate_safe_proxy(exclude_tags=tried_tags) or self._rotate_proxy(exclude_tags=tried_tags)
+            if hasattr(self.youtube_scraper, "invalidate_visitor_data"):
+                self.youtube_scraper.invalidate_visitor_data()
             completed_tasks += 1
             rotated_tag = self._get_current_node_tag()
             if rotated_tag:

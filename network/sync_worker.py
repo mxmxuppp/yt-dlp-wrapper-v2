@@ -54,7 +54,7 @@ MANUAL_TUNING = {
     "max_deep_candidates": 180,
     "max_egress_candidates": 70,
     "target_pool_size": 30,
-    "speed_top_n": 10,
+    "speed_top_n": 15,
     "speed_sample_bytes": 524288,
     "speed_max_read_s": 1.6,
     "pacing_sleep": 0.0,

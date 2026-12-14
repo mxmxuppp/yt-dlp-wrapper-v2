@@ -32,15 +32,20 @@ from core.config import (
     CONTAINER_AUDIO_CODECS,
     AUTO_CLOSE_QUICK_CYCLE,
     MP3_QUALITY_ORDER,
+    MAX_QUICK_FOLDERS,
     normalize_auto_close_value,
     normalize_mp3_quality,
     normalize_proxy_filters,
+    format_quick_folder_name,
+    validate_quick_folder_path,
+    normalize_quick_folders,
     load_app_config,
     save_app_config,
     get_video_audio_codec,
     set_video_audio_codec,
 )
-from core.stream_parser import StreamParser, ParsedStreamSummary, UIStreamOption
+from core.sponsorblock import fetch_sponsorblock_segments
+from core.stream_parser import StreamParser, ParsedStreamSummary, UIStreamOption, format_duration
 from core.history import (
     add_history_entry,
     load_history,
@@ -189,8 +194,23 @@ class WebBridge:
             "proxy": px,
             "cookies": ck,
             "current_dir": self._current_dir,
+            "quick_folders": self._serialize_quick_folders(),
             "config": self._config,
         }
+
+    def _serialize_quick_folders(self) -> List[Dict[str, Any]]:
+        raw = normalize_quick_folders(self._config.get("quick_folders", []))
+        cur_norm = os.path.normcase(os.path.normpath(self._current_dir)) if self._current_dir else ""
+        out: List[Dict[str, Any]] = []
+        for path_str in raw:
+            p = Path(path_str)
+            out.append({
+                "path": path_str,
+                "label": format_quick_folder_name(path_str),
+                "exists": p.is_dir(),
+                "active": bool(cur_norm and os.path.normcase(os.path.normpath(path_str)) == cur_norm),
+            })
+        return out
 
     # --- Window Lifecycle (SW_HIDE + EmptyWorkingSet on close; QUIT on tray exit) ---
 
@@ -335,10 +355,146 @@ class WebBridge:
                 self._current_dir = str(chosen.resolve())
                 self._config["last_directory"] = self._current_dir
                 save_app_config({"last_directory": self._current_dir})
-                return {"success": True, "path": self._current_dir}
+                return {
+                    "success": True,
+                    "path": self._current_dir,
+                    "quick_folders": self._serialize_quick_folders(),
+                }
         except Exception as e:
             return {"success": False, "error": str(e)}
         return {"success": False, "cancelled": True}
+
+    def pick_folder_path(self) -> Dict[str, Any]:
+        """Opens native folder picker and returns the chosen path without mutating current_dir."""
+        try:
+            chosen = choose_directory_dialog(
+                title="Выберите папку для добавления в быстрые",
+                initial_dir=self._current_dir,
+                window=self._window,
+            )
+            if chosen and chosen.exists() and chosen.is_dir():
+                return {"success": True, "path": str(chosen.resolve())}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+        return {"success": False, "cancelled": True}
+
+    def get_quick_folders(self) -> Dict[str, Any]:
+        self._config["quick_folders"] = normalize_quick_folders(self._config.get("quick_folders", []))
+        return {
+            "success": True,
+            "current_dir": self._current_dir,
+            "quick_folders": self._serialize_quick_folders(),
+        }
+
+    def select_quick_folder(self, path: str) -> Dict[str, Any]:
+        ok, resolved, err = validate_quick_folder_path(path)
+        if not ok or resolved is None:
+            return {"success": False, "error": err, "quick_folders": self._serialize_quick_folders()}
+        if not resolved.is_dir():
+            return {
+                "success": False,
+                "missing": True,
+                "resolved_path": str(resolved),
+                "error": f"Папка не найдена на диске: {resolved}",
+                "quick_folders": self._serialize_quick_folders(),
+            }
+        self._current_dir = str(resolved)
+        self._config["last_directory"] = self._current_dir
+        save_app_config({"last_directory": self._current_dir})
+        return {
+            "success": True,
+            "path": self._current_dir,
+            "quick_folders": self._serialize_quick_folders(),
+        }
+
+    def add_quick_folder(self, raw_path: str, create_if_missing: bool = False) -> Dict[str, Any]:
+        ok, resolved, err = validate_quick_folder_path(raw_path)
+        if not ok or resolved is None:
+            return {"success": False, "error": err, "quick_folders": self._serialize_quick_folders()}
+
+        if not resolved.exists():
+            if not create_if_missing:
+                return {
+                    "success": False,
+                    "needs_create": True,
+                    "resolved_path": str(resolved),
+                    "label": format_quick_folder_name(str(resolved)),
+                    "error": f"Папка не существует: {resolved}",
+                    "quick_folders": self._serialize_quick_folders(),
+                }
+            try:
+                resolved.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                return {
+                    "success": False,
+                    "error": f"Не удалось создать папку: {exc}",
+                    "quick_folders": self._serialize_quick_folders(),
+                }
+        elif not resolved.is_dir():
+            return {
+                "success": False,
+                "error": "Указанный путь ведёт к файлу, а не к папке",
+                "quick_folders": self._serialize_quick_folders(),
+            }
+
+        resolved_str = str(resolved)
+        folders = normalize_quick_folders(self._config.get("quick_folders", []))
+        norm_new = os.path.normcase(os.path.normpath(resolved_str))
+        already_present = any(os.path.normcase(os.path.normpath(f)) == norm_new for f in folders)
+
+        if not already_present:
+            if len(folders) >= MAX_QUICK_FOLDERS:
+                return {
+                    "success": False,
+                    "error": f"Максимум {MAX_QUICK_FOLDERS} быстрых папок",
+                    "quick_folders": self._serialize_quick_folders(),
+                }
+            folders.append(resolved_str)
+            self._config["quick_folders"] = folders
+            save_app_config({"quick_folders": folders})
+
+        self._current_dir = resolved_str
+        self._config["last_directory"] = self._current_dir
+        save_app_config({"last_directory": self._current_dir})
+
+        return {
+            "success": True,
+            "already_present": already_present,
+            "created": bool(create_if_missing),
+            "path": resolved_str,
+            "label": format_quick_folder_name(resolved_str),
+            "quick_folders": self._serialize_quick_folders(),
+        }
+
+    def remove_quick_folder(self, path: str) -> Dict[str, Any]:
+        target_norm = os.path.normcase(os.path.normpath(str(path or "").strip()))
+        folders = normalize_quick_folders(self._config.get("quick_folders", []))
+        updated = [f for f in folders if os.path.normcase(os.path.normpath(f)) != target_norm]
+        removed = len(updated) != len(folders)
+        if removed:
+            self._config["quick_folders"] = updated
+            save_app_config({"quick_folders": updated})
+        return {
+            "success": True,
+            "removed": removed,
+            "quick_folders": self._serialize_quick_folders(),
+        }
+
+    def fetch_sponsorblock(self, video_id: str) -> Dict[str, Any]:
+        vid = str(video_id or "").strip()
+        if not vid:
+            return {"success": True, "video_id": "", "segments": []}
+        proxy_url = None
+        try:
+            if self._proxy_adapter and getattr(self._proxy_adapter, "enabled", True):
+                proxy_url = getattr(self._proxy_adapter, "http_proxy_url", None)
+        except Exception:
+            proxy_url = None
+        dur = None
+        if self._last_summary and self._last_summary.media_id == vid and self._last_summary.duration_seconds > 0:
+            dur = float(self._last_summary.duration_seconds)
+        segments = fetch_sponsorblock_segments(vid, proxy_url=proxy_url, duration=dur, timeout=3.5)
+        return {"success": True, "video_id": vid, "segments": segments}
 
     def read_clipboard(self) -> Dict[str, Any]:
         try:
@@ -499,8 +655,10 @@ class WebBridge:
         return self.get_download_settings_state()
 
     def cycle_audio_format(self) -> Dict[str, Any]:
-        order = ["opus", "mp3", "aac", "wav", "flac"]
+        order = ["opus", "mp3", "m4a", "wav", "flac"]
         cur = (self._config.get("default_audio_format") or "opus").lower()
+        if cur == "aac":
+            cur = "m4a"
         idx = order.index(cur) if cur in order else -1
         nxt = order[(idx + 1) % len(order)]
         self._config["default_audio_format"] = nxt
@@ -1481,7 +1639,7 @@ class WebBridge:
 
     # --- Pipeline 2: Download Execution ---
 
-    def start_download(self, format_id: str) -> Dict[str, Any]:
+    def start_download(self, format_id: str, trim_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not self._last_summary or not self._last_clean_url:
             return {"success": False, "error": "Нет активной ссылки для скачивания."}
 
@@ -1520,6 +1678,67 @@ class WebBridge:
             if f"({active_q})" not in selected.label:
                 selected = replace(selected, label=f"{src_c} → MP3 ({active_q})")
 
+        # Parse and validate optional trim range + SponsorBlock cut intervals
+        parsed_trim_start: Optional[float] = None
+        parsed_trim_end: Optional[float] = None
+        parsed_cuts: List[tuple[float, float]] = []
+        if isinstance(trim_opts, dict) and selected.type != "thumbnail":
+            dur = float(summary.duration_seconds or 0)
+            try:
+                if trim_opts.get("start") is not None:
+                    parsed_trim_start = max(0.0, float(trim_opts["start"]))
+                if trim_opts.get("end") is not None:
+                    parsed_trim_end = max(0.0, float(trim_opts["end"]))
+            except (TypeError, ValueError):
+                return {"success": False, "error": "Некорректные значения отрезка времени."}
+            if dur > 0:
+                if parsed_trim_start is not None:
+                    parsed_trim_start = min(parsed_trim_start, dur)
+                if parsed_trim_end is not None:
+                    parsed_trim_end = min(parsed_trim_end, dur)
+            if parsed_trim_start is not None and parsed_trim_end is not None and parsed_trim_end <= parsed_trim_start:
+                return {"success": False, "error": "Конец отрезка должен быть больше начала."}
+            raw_cuts = trim_opts.get("cut_segments")
+            if isinstance(raw_cuts, list):
+                for item in raw_cuts:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        try:
+                            cs, ce = float(item[0]), float(item[1])
+                            if ce > cs >= 0.0:
+                                parsed_cuts.append((cs, ce))
+                        except (TypeError, ValueError):
+                            continue
+                    elif isinstance(item, dict) and "start" in item and "end" in item:
+                        try:
+                            cs, ce = float(item["start"]), float(item["end"])
+                            if ce > cs >= 0.0:
+                                parsed_cuts.append((cs, ce))
+                        except (TypeError, ValueError):
+                            continue
+
+            from downloader.media_cutter import compute_kept_intervals, has_effective_trim_or_cut
+            if has_effective_trim_or_cut(dur if dur > 0 else None, parsed_trim_start, parsed_trim_end, parsed_cuts):
+                try:
+                    compute_kept_intervals(dur if dur > 0 else None, parsed_trim_start, parsed_trim_end, parsed_cuts)
+                except ValueError as e:
+                    return {"success": False, "error": str(e)}
+                badges: List[str] = []
+                if (parsed_trim_start and parsed_trim_start > 0.25) or (
+                    parsed_trim_end is not None and dur > 0 and (dur - parsed_trim_end) > 0.25
+                ):
+                    s_lbl = format_duration(int(round(parsed_trim_start or 0)))
+                    e_lbl = format_duration(int(round(parsed_trim_end if parsed_trim_end is not None else dur)))
+                    badges.append(f"{s_lbl}–{e_lbl}")
+                if parsed_cuts:
+                    badges.append(f"-SB:{len(parsed_cuts)}")
+                if badges:
+                    from dataclasses import replace
+                    selected = replace(selected, label=f"{selected.label} [{' | '.join(badges)}]")
+            else:
+                parsed_trim_start = None
+                parsed_trim_end = None
+                parsed_cuts = []
+
         with self._download_lock:
             if self._active_download_cancel is not None:
                 self._active_download_cancel.set()
@@ -1535,7 +1754,7 @@ class WebBridge:
             self._daemon_client.notify_download_start(f"dl_{current_id}")
             self._download_thread = threading.Thread(
                 target=self._run_download_worker,
-                args=(selected, current_id, cancel_ev),
+                args=(selected, current_id, cancel_ev, parsed_trim_start, parsed_trim_end, parsed_cuts),
                 daemon=True,
                 name=f"UIDownloadWorker_{current_id}",
             )
@@ -1548,6 +1767,9 @@ class WebBridge:
         selected: UIStreamOption,
         download_id: int,
         cancel_ev: threading.Event,
+        trim_start: Optional[float] = None,
+        trim_end: Optional[float] = None,
+        cut_segments: Optional[List[tuple[float, float]]] = None,
     ) -> None:
         clean_url = self._last_clean_url or ""
         scrape_res = self._last_scrape_res
@@ -1599,6 +1821,9 @@ class WebBridge:
                 progress_callback=_progress_cb,
                 cancel_event=cancel_ev,
                 config_override=self._config,
+                trim_start=trim_start,
+                trim_end=trim_end,
+                cut_segments=cut_segments,
             )
             self._last_download_result = dl_result
             copied_to_clipboard = False

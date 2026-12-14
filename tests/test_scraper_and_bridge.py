@@ -702,3 +702,222 @@ class TestProxyIntegrationV3:
         # Negative 403 feedback recorded for Node-1, positive speed feedback recorded for Node-2
         assert any(tag == "Node-1" and ok is False and "403" in ek for tag, _, ok, ek in px.feedback)
         assert any(tag == "Node-2" and ok is True and (sp or 0) > 0 for tag, sp, ok, _ in px.feedback)
+
+
+class TestScraperAndDownloaderHardening:
+    def test_unplayable_invalidates_visitor_data_and_not_false_login_error(self, monkeypatch):
+        import scraper.youtube as yt_mod
+        from scraper.session import ContentNotFoundError, LoginRequiredError
+
+        scraper = yt_mod.YouTubeScraper(cookie_manager=None)
+        scraper._visitor_data = "stale-visitor-token"
+        scraper._visitor_data_ts = time.time()
+
+        # 1. Plain UNPLAYABLE ("This video is not available.") must NOT claim login is required
+        #    and MUST invalidate cached visitorData for VISIONOS.
+        monkeypatch.setattr(
+            yt_mod,
+            "request_json",
+            lambda **kw: {
+                "playabilityStatus": {
+                    "status": "UNPLAYABLE",
+                    "reason": "This video is not available.",
+                }
+            },
+        )
+        with pytest.raises(ContentNotFoundError) as exc_info:
+            scraper.scrape_video("abc12345678", client_profile="VISIONOS", timeout=1.0)
+        assert "Видео недоступно" in str(exc_info.value)
+        assert "авторизация" not in str(exc_info.value).lower()
+        assert scraper._visitor_data is None
+
+        # 2. Explicit LOGIN_REQUIRED still raises LoginRequiredError
+        scraper._visitor_data = "fresh-token"
+        scraper._visitor_data_ts = time.time()
+        monkeypatch.setattr(
+            yt_mod,
+            "request_json",
+            lambda **kw: {
+                "playabilityStatus": {
+                    "status": "LOGIN_REQUIRED",
+                    "reason": "Sign in to confirm your identity",
+                }
+            },
+        )
+        with pytest.raises(LoginRequiredError):
+            scraper.scrape_video("abc12345678", client_profile="VISIONOS", timeout=1.0)
+        assert scraper._visitor_data is None
+
+    def test_safehop_rotation_invalidates_visitor_data(self, monkeypatch):
+        from scraper.models import StreamFormat
+
+        class FakeProxyManager:
+            def __init__(self):
+                self.http_proxy_url = "http://127.0.0.1:12211"
+                self.current_country = "US"
+                self.current_node_tag = "node-1"
+                self.rotations = 0
+
+            def is_direct_allowed(self, svc):
+                return False
+
+            def ensure_running(self):
+                return True
+
+            def rotate_safe_region(self, exclude_tags=None):
+                self.rotations += 1
+                self.current_node_tag = f"node-{self.rotations + 1}"
+                return "NL"
+
+        pm = FakeProxyManager()
+        pipe = ScraperPipeline(proxy_manager=pm, cache=MetadataCache(), max_retries=1)
+        pipe.youtube_scraper._visitor_data = "ip1-visitor"
+        pipe.youtube_scraper._visitor_data_ts = time.time()
+
+        seen_visitor_after_rotate = []
+
+        def fake_scrape(url, session=None, proxy_url=None, timeout=6.0, client_profile=None):
+            if pm.rotations == 0:
+                return MediaMetadata(id="vid12345678", title="Empty", formats=[])
+            seen_visitor_after_rotate.append(pipe.youtube_scraper._visitor_data)
+            return MediaMetadata(
+                id="vid12345678",
+                title="OK",
+                formats=[
+                    StreamFormat(format_id="251", url="https://ex/251", has_video=False, has_audio=True),
+                ],
+            )
+
+        monkeypatch.setattr(pipe.youtube_scraper, "scrape", fake_scrape)
+        monkeypatch.setattr(pipe.ytdlp_fallback, "extract", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("skip")))
+
+        try:
+            res = pipe.scrape("https://music.youtube.com/watch?v=vid12345678", use_cache=False)
+        finally:
+            pipe.close()
+
+        assert res.success is True
+        assert pm.rotations == 1
+        assert seen_visitor_after_rotate and all(v is None for v in seen_visitor_after_rotate)
+
+    def test_ytdlp_fallback_skips_second_pass_when_deadline_nearly_expired(self, monkeypatch, tmp_path):
+        import contextlib
+        import yt_dlp
+
+        class FakeCookieMgr:
+            is_ready = True
+
+            @contextlib.contextmanager
+            def netscape_temp_file(self):
+                p = tmp_path / "c.txt"
+                p.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+                yield p
+
+        calls = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=False):
+                calls.append((bool(self.opts.get("cookiefile")), self.opts.get("extractor_args", {}).get("youtube", {}).get("player_client")))
+                raise yt_dlp.utils.ExtractorError("Video unavailable")
+
+        monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+        fb = YtdlpFallback(cookie_manager=FakeCookieMgr())
+        # Give only 1.8s remaining -> authed pass runs, anonymous second pass must be skipped (< 2.5s left)
+        with pytest.raises(Exception) as exc_info:
+            fb.extract("https://music.youtube.com/watch?v=abc12345678", deadline=time.monotonic() + 1.8)
+        assert len(calls) == 1
+        assert calls[0][0] is True
+        assert "visionos" not in (calls[0][1] or [])
+        assert "unavailable" in str(exc_info.value).lower()
+
+    def test_downloader_logs_unexpected_error_and_formats_unbound_local_retry(self, tmp_path, monkeypatch, caplog):
+        import logging
+        from pathlib import Path
+        from downloader.manager import Downloader
+        from downloader.engine import YtdlpDownloadEngine
+
+        class FakeProxy:
+            enabled = True
+            is_syncing = False
+            is_running = True
+            http_proxy_url = "http://127.0.0.1:12211"
+            current_node_tag = "PL-1"
+
+            def __init__(self):
+                self.rotations = 0
+
+            def is_direct_allowed(self, svc):
+                return False
+
+            def ensure_running(self):
+                return True
+
+            def rotate_same_location_or_next(self, exclude_tags=None):
+                self.rotations += 1
+                self.current_node_tag = f"NL-{self.rotations}"
+                return self.current_node_tag, "NL"
+
+        # 1. YtdlpDownloadEngine logs full traceback on unexpected UnboundLocalError
+        class BrokenYDL:
+            def __init__(self, opts):
+                self.params = opts
+                self._pps = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def add_post_processor(self, pp):
+                pass
+
+            def extract_info(self, url, download=True):
+                raise UnboundLocalError("cannot access local variable 'err' where it is not associated with a value")
+
+        monkeypatch.setattr("downloader.engine.RobustYoutubeDL", BrokenYDL)
+        with caplog.at_level(logging.ERROR, logger="downloader.engine"):
+            with pytest.raises(Exception) as exc_info:
+                YtdlpDownloadEngine.execute("https://www.youtube.com/watch?v=abc12345678", {"quiet": True})
+        assert "cannot access local variable 'err'" in str(exc_info.value)
+        assert any("Непредвиденный сбой загрузчика" in r.message for r in caplog.records)
+
+        # 2. Downloader retry loop emits readable message and rotates proxy
+        px = FakeProxy()
+        dl = Downloader(
+            config={"last_directory": str(tmp_path), "default_video_format": "mp4", "embed_thumbnail": False, "embed_metadata": False},
+            proxy_provider=px,
+        )
+        monkeypatch.setattr("downloader.manager.prewarm_ffmpeg_worker", lambda: None)
+
+        seen_steps = []
+        attempt_n = {"n": 0}
+
+        def fake_execute(url, ydl_opts, **kw):
+            attempt_n["n"] += 1
+            if attempt_n["n"] == 1:
+                raise RuntimeError("Непредвиденный сбой загрузчика: cannot access local variable 'err' where it is not associated with a value")
+            out_dir = Path(ydl_opts["paths"]["home"])
+            (out_dir / "track.opus").write_bytes(b"\x00" * 1024)
+            return {"id": "abc12345678", "title": "OK", "duration": 10}, []
+
+        monkeypatch.setattr(YtdlpDownloadEngine, "execute", staticmethod(fake_execute))
+        res = dl.download(
+            "https://www.youtube.com/watch?v=abc12345678",
+            output_dir=str(tmp_path),
+            audio_only=True,
+            audio_format="opus",
+            progress_callback=lambda p: seen_steps.append(p.step_description),
+        )
+        assert res.success is True
+        assert px.rotations == 1
+        assert any("Сбой HTTP-загрузчика yt-dlp" in s for s in seen_steps)

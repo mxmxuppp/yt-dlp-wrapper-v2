@@ -509,13 +509,13 @@ class ProxyManager:
         self.store.set_str(PROXY_SECTION, "ActiveProfileId", self.active_profile_id)
         self.store.set_str(PROXY_SECTION, "SharedProfileId", self.shared_profile_id or "")
 
-        active_prof = self.get_active_profile()
-        # Keep legacy top-level keys mirrored for default/active profile compatibility with core.config
-        self.store.set_str(PROXY_SECTION, "CurrentNode", active_prof.current_node_tag or "")
-        self.store.set_str(PROXY_SECTION, "SourceType", active_prof.source_type)
-        self.store.set_str(PROXY_SECTION, "SubscriptionUrl", active_prof.subscription_url)
-        self.store.set_str(PROXY_SECTION, "LastSyncedAt", active_prof.last_synced_at or "")
-        self.store.set_json(PROXY_SECTION, "NodeFilters", active_prof.filters)
+        mirror_prof = self.profiles.get(DEFAULT_PROFILE_ID) or self.get_active_profile()
+        # Keep legacy top-level keys mirrored for default profile compatibility without clobbering on switch
+        self.store.set_str(PROXY_SECTION, "CurrentNode", mirror_prof.current_node_tag or "")
+        self.store.set_str(PROXY_SECTION, "SourceType", mirror_prof.source_type)
+        self.store.set_str(PROXY_SECTION, "SubscriptionUrl", mirror_prof.subscription_url)
+        self.store.set_str(PROXY_SECTION, "LastSyncedAt", mirror_prof.last_synced_at or "")
+        self.store.set_json(PROXY_SECTION, "NodeFilters", mirror_prof.filters)
 
         if profile_id and profile_id in self.profiles:
             return self._save_profile_locked(self.profiles[profile_id])
@@ -1871,7 +1871,13 @@ class ProxyManager:
         - Measures real CDN throughput (speed_kbps) on top nodes and selects independent best DOWNLOAD & SHARED nodes.
         """
         if not self._sync_lock.acquire(blocking=False):
-            return {"success": False, "error": "Обновление прокси уже выполняется", "working": 0}
+            # Manual sync preempts any quiet background refresh cleanly instead of failing with a lock error
+            if mode == "manual" and self.sync_mode == "background":
+                self.cancel_sync()
+                if not self._sync_lock.acquire(timeout=3.5):
+                    return {"success": False, "error": "Обновление прокси уже выполняется", "working": 0}
+            else:
+                return {"success": False, "error": "Обновление прокси уже выполняется", "working": 0}
 
         use_isolated = self._should_use_isolated_worker(isolated)
         t_start = time.perf_counter()
@@ -2253,7 +2259,9 @@ class ProxyManager:
             sh_prof = self.get_shared_profile()
             curr_dl = self.get_current_node(lane=LANE_DOWNLOAD)
             curr_sh = self.get_current_node(lane=LANE_SHARED)
-            has_nodes = len(dl_prof.nodes) > 0
+            has_dl_nodes = len(dl_prof.nodes) > 0
+            has_any = has_dl_nodes or (self.shared_port_enabled and len(sh_prof.nodes) > 0)
+            syncing_prof = self.profiles.get(self.syncing_profile_id) if self.syncing_profile_id else None
             shared_active = bool(
                 self.shared_port_enabled and self.is_running and self.runner.active_shared_port == self.shared_port
             )
@@ -2264,10 +2272,12 @@ class ProxyManager:
                 "is_syncing": self.is_syncing,
                 "sync_mode": self.sync_mode,
                 "syncing_profile_id": self.syncing_profile_id,
+                "syncing_profile_name": syncing_prof.name if syncing_prof else "",
                 "status": self.status,
-                "has_nodes": has_nodes,
+                "has_nodes": has_dl_nodes,
+                "has_any_nodes": has_any,
                 # Download lane (port 12211 -> GLOBAL)
-                "country": curr_dl.effective_country if (curr_dl and self.is_running) else ("NO NODES" if not has_nodes else "OFF"),
+                "country": curr_dl.effective_country if (curr_dl and self.is_running) else ("NO NODES" if not has_dl_nodes else "OFF"),
                 "node_tag": curr_dl.tag if curr_dl else "",
                 "node_speed_kbps": curr_dl.speed_kbps if curr_dl else None,
                 "node_speed_label": _format_speed_label(curr_dl.speed_kbps if curr_dl else None),

@@ -188,15 +188,16 @@ def in_process_get_audio_codec(path: str | Path) -> Optional[str]:
         return None
 
     if ext == ".mp4":
-        if _is_mp4_video(p) and not _is_mp4_audio(p):
-            return None
         try:
             size = p.stat().st_size
+            read_win = 524288  # 512 KB covers large moov boxes (1080p/4K + cover art)
             with open(p, "rb") as fp:
-                chunks = fp.read(65536)
-                if size > 65536:
-                    fp.seek(max(0, size - 65536))
-                    chunks += fp.read(65536)
+                chunks = fp.read(read_win)
+                if size > read_win:
+                    fp.seek(max(0, size - read_win))
+                    chunks += fp.read(read_win)
+            if b"vmhd" in chunks and b"smhd" not in chunks:
+                return None
             if b"Opus" in chunks or b"dOps" in chunks:
                 return "opus"
             if b".mp3" in chunks:
@@ -209,8 +210,9 @@ def in_process_get_audio_codec(path: str | Path) -> Optional[str]:
                 return "eac3"
             if b"alac" in chunks:
                 return "alac"
-            if b"mp4a" in chunks:
-                idx = chunks.find(b"esds")
+            mp4a_idx = chunks.find(b"mp4a")
+            if mp4a_idx != -1:
+                idx = chunks.find(b"esds", mp4a_idx, mp4a_idx + 128)
                 if idx != -1:
                     esds_slice = chunks[idx:idx + 64]
                     if b"\x04" in esds_slice and (b"\x6b\x15" in esds_slice or b"\x69\x15" in esds_slice):
@@ -394,6 +396,136 @@ def in_process_embed_thumbnail(filepath: str | Path, cover_path: str | Path) -> 
     return False
 
 
+def _safe_ffmpeg_threads() -> int:
+    """Caps FFmpeg thread count at ~75% of logical CPUs to stay safely below 90% host CPU."""
+    cores = os.cpu_count() or 2
+    return max(1, min(cores, int(cores * 0.75)))
+
+
+def _escape_ffmetadata_val(value: str) -> str:
+    s = str(value or "")
+    s = s.replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;").replace("#", "\\#")
+    s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\\n")
+    return s
+
+
+def _write_ffmetadata_file(info: Dict[str, Any], dest_dir: Path) -> Optional[Path]:
+    """Generates a UTF-8 FFmpeg metadata + chapters sidecar file in < 1 ms."""
+    import uuid
+
+    lines = [";FFMETADATA1"]
+    title = str(info.get("title") or "").strip()
+    artist = str(info.get("artist") or info.get("uploader") or info.get("channel") or "").strip()
+    album = str(info.get("album") or "").strip()
+    year = str(info.get("release_year") or str(info.get("upload_date") or "")[:4] or "").strip()
+    desc = str(info.get("description") or "").strip()
+    if len(desc) > 4000:
+        desc = desc[:4000]
+
+    if title:
+        lines.append(f"title={_escape_ffmetadata_val(title)}")
+    if artist:
+        lines.append(f"artist={_escape_ffmetadata_val(artist)}")
+    if album:
+        lines.append(f"album={_escape_ffmetadata_val(album)}")
+    if year:
+        lines.append(f"date={_escape_ffmetadata_val(year)}")
+    if desc:
+        lines.append(f"comment={_escape_ffmetadata_val(desc)}")
+
+    chapters = info.get("chapters") or []
+    dur_val = float(info.get("duration") or 0.0)
+    if isinstance(chapters, list):
+        for idx, ch in enumerate(chapters):
+            if not isinstance(ch, dict):
+                continue
+            try:
+                st = max(0.0, float(ch.get("start_time")))
+            except (TypeError, ValueError):
+                continue
+            et_raw = ch.get("end_time")
+            et = None
+            if et_raw is not None:
+                try:
+                    et = float(et_raw)
+                except (TypeError, ValueError):
+                    et = None
+            if et is None or et <= st:
+                if idx + 1 < len(chapters) and isinstance(chapters[idx + 1], dict):
+                    try:
+                        et = float(chapters[idx + 1].get("start_time"))
+                    except (TypeError, ValueError):
+                        et = None
+                if (et is None or et <= st) and dur_val > st:
+                    et = dur_val
+            if et is None or et <= st:
+                continue
+            ch_title = str(ch.get("title") or f"Chapter {idx + 1}").strip()
+            lines.append("[CHAPTER]")
+            lines.append("TIMEBASE=1/1000")
+            lines.append(f"START={int(round(st * 1000.0))}")
+            lines.append(f"END={int(round(et * 1000.0))}")
+            lines.append(f"title={_escape_ffmetadata_val(ch_title)}")
+
+    if len(lines) <= 1:
+        return None
+    meta_path = dest_dir / f"_ffmeta_{uuid.uuid4().hex[:8]}.txt"
+    try:
+        meta_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return meta_path
+    except Exception:
+        return None
+
+
+def _convert_thumb_to_jpeg_in_process(thumb_path: Path) -> Optional[Path]:
+    """Converts WebP/other thumbnail to compact JPEG in memory via PIL (~10 ms, zero FFmpeg)."""
+    if not thumb_path.is_file() or thumb_path.stat().st_size == 0:
+        return None
+    ext = thumb_path.suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        return thumb_path
+    try:
+        from PIL import Image
+        out_jpg = thumb_path.with_name(f"{thumb_path.stem}_embed.jpg")
+        with Image.open(thumb_path) as im:
+            rgb = im.convert("RGB") if im.mode != "RGB" else im
+            rgb.save(out_jpg, "JPEG", quality=92)
+        if out_jpg.is_file() and out_jpg.stat().st_size > 0:
+            return out_jpg
+    except Exception:
+        pass
+    return None
+
+
+def _try_fast_mp4_mux_only(files_to_merge: List[str], destination_path: str) -> bool:
+    """Pure in-process MP4+M4A mux (~20 ms, moov at tail so mutagen appends tags/cover in ~10 ms)."""
+    if len(files_to_merge) != 2:
+        return False
+    dest_p = Path(destination_path)
+    if dest_p.suffix.lower() != ".mp4":
+        return False
+    f1, f2 = Path(files_to_merge[0]), Path(files_to_merge[1])
+    ext1, ext2 = f1.suffix.lower(), f2.suffix.lower()
+    video_file = None
+    audio_file = None
+    if _is_mp4_video(f1) and _is_mp4_audio(f2):
+        video_file, audio_file = f1, f2
+    elif _is_mp4_video(f2) and _is_mp4_audio(f1):
+        video_file, audio_file = f2, f1
+    elif ext1 == ".mp4" and ext2 in (".m4a", ".mp4"):
+        video_file, audio_file = f1, f2
+    elif ext2 == ".mp4" and ext1 in (".m4a", ".mp4"):
+        video_file, audio_file = f2, f1
+    if video_file is None or audio_file is None:
+        return False
+    try:
+        from downloader.mp4_muxer import remux_mp4
+        return bool(remux_mp4(video_file, audio_file, destination_path))
+    except Exception as e:
+        logger.debug("mp4_muxer fast path fallback: %s", e)
+        return False
+
+
 def _get_embedded_ffmpeg_runner():
     try:
         from downloader.ffmpeg_worker import run_ffmpeg_isolated
@@ -482,6 +614,26 @@ def in_process_extract_audio(
 
     ext = p.suffix.lower().lstrip(".")
     if ext == target_fmt:
+        # YouTube DASH .m4a (itag 140) is fragmented fMP4 (moof+mdat); remuxing to standard
+        # non-fragmented M4A (-c:a copy +faststart) takes ~25ms and guarantees player/editor compatibility.
+        if ext == "m4a":
+            try:
+                with open(p, "rb") as _fp:
+                    head = _fp.read(65536)
+                if b"moof" in head or b"mvex" in head:
+                    tmp_m4a = p.with_name(f"{p.stem}_std.m4a")
+                    ffmpeg_run = _get_embedded_ffmpeg_runner()
+                    rc, _, _ = ffmpeg_run([
+                        "-y", "-loglevel", "error",
+                        "-i", str(p), "-vn", "-c:a", "copy", "-movflags", "+faststart",
+                        str(tmp_m4a),
+                    ])
+                    if rc == 0 and tmp_m4a.is_file() and tmp_m4a.stat().st_size > 0:
+                        os.replace(tmp_m4a, p)
+                    elif tmp_m4a.is_file():
+                        tmp_m4a.unlink(missing_ok=True)
+            except Exception as e:
+                logger.debug("DASH m4a de-fragmentation skipped: %s", e)
         return [], information
 
     dest_path = p.with_suffix("." + target_fmt)
@@ -689,10 +841,20 @@ def _install_ffmpeg_and_media_hooks() -> None:
         if (self.basename or "ffmpeg") == "ffmpeg":
             cmd += [encodeArgument("-loglevel"), encodeArgument("repeat+info")]
 
+        dl_params = getattr(self._downloader, "params", {}) or {}
+        defer_faststart = bool(dl_params.get("defer_faststart", False))
+        # Avoid moving moov to front on intermediate passes when EmbedThumbnailPP will still mutate the MP4
+        pps_list = getattr(self._downloader, "_pps", {}).get("post_process", []) if self._downloader else []
+        pending_thumb_embed = (
+            self.__class__.__name__ != "EmbedThumbnailPP"
+            and any(pp.__class__.__name__ == "EmbedThumbnailPP" for pp in pps_list)
+        )
+        allow_faststart = (not defer_faststart) and (not pending_thumb_embed)
+
         def make_args(file, args, name, number):
             keys = [f"_{name}{number}", f"_{name}"]
             if name == "o":
-                if os.path.splitext(str(file))[1].lower() in (".mp4", ".m4a", ".mov"):
+                if allow_faststart and os.path.splitext(str(file))[1].lower() in (".mp4", ".m4a", ".mov"):
                     args += ["-movflags", "+faststart"]
                 if number == 1:
                     keys.append("")
@@ -744,11 +906,14 @@ def _install_ffmpeg_and_media_hooks() -> None:
 
     FFmpegPostProcessor.real_run_ffmpeg = _real_run_ffmpeg
 
-    # 4. FFmpegMergerPP.run: respect requested audio codec transcoding (e.g. MP4 -> MP3)
+    # 4. FFmpegMergerPP.run: ~20ms MP4 muxer OR One-Pass FFmpeg Finalizer (merge + audio codec + metadata/chapters + JPEG cover)
     FFmpegMergerPP = ff_mod.FFmpegMergerPP
 
     def _merger_run(self, info):
         filename = info["filepath"]
+        dest_p = Path(filename)
+        dest_ext = dest_p.suffix.lower()
+        files_to_merge = list(info.get("__files_to_merge") or [])
         extra_args = self._configuration_args(self.basename or "ffmpeg", ["_o1", "_o", ""])
         target_acodec = _extract_target_audio_codec(extra_args)
 
@@ -772,18 +937,183 @@ def _install_ffmpeg_and_media_hooks() -> None:
                         source_acodec = raw_ac
                     break
             if source_acodec is None:
-                for fp in info.get("__files_to_merge", []):
+                for fp in files_to_merge:
                     detected = self.get_audio_codec(fp)
                     if detected:
                         source_acodec = detected
                         break
             needs_audio_transcode = (source_acodec != target_acodec)
 
+        dl_params = getattr(self._downloader, "params", {}) or {}
+        defer_faststart = bool(dl_params.get("defer_faststart", False))
+        pps_list = getattr(self._downloader, "_pps", {}).get("post_process", []) if self._downloader else []
+        want_meta = any(pp.__class__.__name__ == "FFmpegMetadataPP" for pp in pps_list)
+        want_thumb = any(pp.__class__.__name__ == "EmbedThumbnailPP" for pp in pps_list)
+        want_chapters = want_meta and bool(info.get("chapters"))
+
+        # Fast Path A: Pure in-process MP4+M4A mux (~20 ms, moov at tail -> mutagen tags/cover in ~15 ms)
+        if not needs_audio_transcode and not want_chapters and _try_fast_mp4_mux_only(files_to_merge, filename):
+            info["__audio_transcoded"] = True
+            return files_to_merge, info
+
+        # Fast Path B: One-Pass FFmpeg Finalizer (merges streams + transcodes audio if needed + embeds
+        # metadata/chapters + embeds PIL-converted JPEG cover + optional faststart in ONE disk pass!)
+        if len(files_to_merge) >= 2 and dest_ext in (".mp4", ".m4a", ".mov", ".mkv"):
+            meta_file: Optional[Path] = None
+            temp_cover_jpg: Optional[Path] = None
+            temp_fast_mp3: Optional[Path] = None
+            temp_filename = prepend_extension(filename, "temp")
+            try:
+                effective_files = list(files_to_merge)
+                effective_needs_transcode = needs_audio_transcode
+                req_fmts = info.get("requested_formats") or []
+
+                # Multi-core parallel RAM MP3 pre-encode for MP4/MKV+MP3 (4-5x faster than single-threaded LAME!)
+                if (
+                    effective_needs_transcode
+                    and target_acodec == "mp3"
+                    and len(req_fmts) == len(effective_files)
+                ):
+                    aud_idx = next(
+                        (
+                            i for i, fmt in enumerate(req_fmts)
+                            if fmt.get("acodec") not in (None, "none") and fmt.get("vcodec") in (None, "none")
+                        ),
+                        None,
+                    )
+                    dur_sec = float(info.get("duration") or 0.0)
+                    if aud_idx is not None and (dur_sec >= 35.0 or Path(effective_files[aud_idx]).stat().st_size >= 450_000):
+                        try:
+                            from downloader.audio_pipeline import transcode_audio_file
+                            import uuid as _uuid
+
+                            aud_src = Path(effective_files[aud_idx])
+                            cand_mp3 = dest_p.parent / f"_fast_a_{_uuid.uuid4().hex[:8]}.mp3"
+                            mp3_preset = dl_params.get("mp3_preset") or "best"
+                            cancel_ev = dl_params.get("cancel_event")
+                            ok_mp3 = transcode_audio_file(
+                                input_path=aud_src,
+                                dest_path=cand_mp3,
+                                target_fmt="mp3",
+                                mp3_preset=mp3_preset,
+                                duration_sec=dur_sec if dur_sec > 0 else None,
+                                cancel_event=cancel_ev,
+                            )
+                            if ok_mp3 and cand_mp3.is_file() and cand_mp3.stat().st_size > 0:
+                                temp_fast_mp3 = cand_mp3
+                                effective_files[aud_idx] = str(cand_mp3)
+                                effective_needs_transcode = False
+                        except Exception as mp3_err:
+                            from downloader.models import DownloadCancelledError
+                            if isinstance(mp3_err, DownloadCancelledError):
+                                raise
+                            logger.debug("Parallel MP3 pre-encode fallback: %s", mp3_err)
+
+                cmd: List[str] = ["-y", "-loglevel", "error", "-threads", str(_safe_ffmpeg_threads())]
+                for fp in effective_files:
+                    cmd.extend(["-i", str(fp)])
+
+                next_idx = len(effective_files)
+                meta_idx: Optional[int] = None
+                if want_meta:
+                    meta_file = _write_ffmetadata_file(info, dest_p.parent)
+                    if meta_file is not None:
+                        cmd.extend(["-i", str(meta_file)])
+                        meta_idx = next_idx
+                        next_idx += 1
+
+                cover_idx: Optional[int] = None
+                orig_thumb_fp: Optional[str] = None
+                if want_thumb and dest_ext in (".mp4", ".m4a", ".mov") and info.get("thumbnails"):
+                    t_idx = next((-i for i, t in enumerate(info["thumbnails"][::-1], 1) if t.get("filepath")), None)
+                    if t_idx is not None:
+                        cand_fp = Path(info["thumbnails"][t_idx]["filepath"])
+                        if cand_fp.is_file() and cand_fp.stat().st_size > 0:
+                            orig_thumb_fp = str(cand_fp)
+                            jpg_p = _convert_thumb_to_jpeg_in_process(cand_fp)
+                            if jpg_p is not None:
+                                if jpg_p != cand_fp:
+                                    temp_cover_jpg = jpg_p
+                                cmd.extend(["-i", str(jpg_p)])
+                                cover_idx = next_idx
+                                next_idx += 1
+
+                # Stream mapping
+                audio_streams = 0
+                if len(req_fmts) == len(effective_files):
+                    for i, fmt in enumerate(req_fmts):
+                        if fmt.get("vcodec") != "none":
+                            cmd.extend(["-map", f"{i}:v:0"])
+                        if fmt.get("acodec") != "none":
+                            cmd.extend(["-map", f"{i}:a:0"])
+                            aac_fixup = (
+                                not effective_needs_transcode
+                                and temp_fast_mp3 is None
+                                and str(fmt.get("protocol") or "").startswith("m3u8")
+                                and self.get_audio_codec(fmt["filepath"]) == "aac"
+                            )
+                            if aac_fixup:
+                                cmd.extend([f"-bsf:a:{audio_streams}", "aac_adtstoasc"])
+                            audio_streams += 1
+                else:
+                    for i in range(len(effective_files)):
+                        cmd.extend(["-map", str(i)])
+
+                if cover_idx is not None:
+                    cmd.extend(["-map", f"{cover_idx}:v:0"])
+                if meta_idx is not None:
+                    cmd.extend(["-map_metadata", str(meta_idx), "-map_chapters", str(meta_idx)])
+
+                # Codec flags: always stream-copy video; copy or transcode audio as requested
+                cmd.extend(["-c:v:0", "copy"])
+                if cover_idx is not None:
+                    cmd.extend(["-c:v:1", "copy", "-disposition:v:1", "attached_pic"])
+                if effective_needs_transcode and extra_args:
+                    cmd.extend(list(extra_args))
+                else:
+                    cmd.extend(["-c:a", "copy"])
+
+                # Apply +faststart ONCE at the end if no further post-processing will mutate the file
+                if dest_ext in (".mp4", ".m4a", ".mov") and not defer_faststart and (not want_thumb or cover_idx is not None):
+                    cmd.extend(["-movflags", "+faststart"])
+
+                cmd.append(str(temp_filename))
+
+                self.to_screen(f'Merging formats into "{filename}"')
+                ffmpeg_run = _get_embedded_ffmpeg_runner()
+                rc, _, err = ffmpeg_run(cmd)
+                if rc == 0 and Path(temp_filename).is_file() and Path(temp_filename).stat().st_size > 0:
+                    os.replace(temp_filename, filename)
+                    info["__audio_transcoded"] = True
+                    if meta_idx is not None:
+                        info["__metadata_embedded"] = True
+                    if cover_idx is not None:
+                        info["__thumbnail_embedded"] = True
+                        if orig_thumb_fp:
+                            info["__embedded_orig_thumb"] = orig_thumb_fp
+                    return files_to_merge, info
+                logger.debug("One-pass FFmpeg finalize fallback (rc=%s): %s", rc, (err or "")[-240:])
+            except Exception as one_err:
+                logger.debug("One-pass FFmpeg finalize exception fallback: %s", one_err)
+            finally:
+                for p_clean in (meta_file, temp_cover_jpg, temp_fast_mp3):
+                    if p_clean is not None:
+                        try:
+                            if p_clean.is_file():
+                                p_clean.unlink()
+                        except Exception:
+                            pass
+                try:
+                    if Path(temp_filename).is_file():
+                        Path(temp_filename).unlink()
+                except Exception:
+                    pass
+
         if not needs_audio_transcode:
             try:
-                if in_process_merge_formats(info.get("__files_to_merge", []), filename):
+                if in_process_merge_formats(files_to_merge, filename):
                     info["__audio_transcoded"] = True
-                    return info.get("__files_to_merge", []), info
+                    return files_to_merge, info
             except Exception:
                 pass
 
@@ -874,11 +1204,13 @@ def _install_ffmpeg_and_media_hooks() -> None:
 
     FFmpegExtractAudioPP.run = _pp_run_wrapper(ff_mod.PostProcessor._restrict_to(images=False)(_ea_run))
 
-    # 7. FFmpegMetadataPP: fast in-process mutagen tagging (falls back to _ffmpeg.pyd for chapters/mkv)
+    # 7. FFmpegMetadataPP: skip if already muxed in one-pass; else fast mutagen tagging
     FFmpegMetadataPP = ff_mod.FFmpegMetadataPP
     _orig_meta_run = FFmpegMetadataPP.run
 
     def _meta_run(self, info):
+        if info.get("__metadata_embedded"):
+            return [], info
         try:
             self._fixup_chapters(info)
         except Exception:
@@ -893,23 +1225,36 @@ def _install_ffmpeg_and_media_hooks() -> None:
 
     FFmpegMetadataPP.run = _pp_run_wrapper(ff_mod.PostProcessor._restrict_to(images=False)(_meta_run))
 
-    # 8. EmbedThumbnailPP: fast in-process mutagen cover embedding after WebP->PNG conversion
+    # 8. EmbedThumbnailPP: skip if already muxed in one-pass; else fast PIL WebP->JPEG + mutagen
     EmbedThumbnailPP = eth_mod.EmbedThumbnailPP
     _orig_eth_run = EmbedThumbnailPP.run
 
     def _eth_run(self, info):
+        if info.get("__thumbnail_embedded"):
+            to_del = []
+            orig_t = info.get("__embedded_orig_thumb")
+            if orig_t and not self._already_have_thumbnail and os.path.exists(orig_t):
+                to_del.append(orig_t)
+            return to_del, info
+
         filename = info.get("filepath")
         if filename and info.get("thumbnails"):
             idx = next((-i for i, t in enumerate(info["thumbnails"][::-1], 1) if t.get("filepath")), None)
             if idx is not None:
                 thumb_fp = info["thumbnails"][idx]["filepath"]
                 if os.path.exists(thumb_fp):
-                    convertor = ff_mod.FFmpegThumbnailsConvertorPP(self._downloader)
-                    convertor.fixup_webp(info, idx)
-                    orig_thumb = thumb_fp = info["thumbnails"][idx]["filepath"]
+                    orig_thumb = thumb_fp
                     thumb_ext = os.path.splitext(thumb_fp)[1][1:].lower()
                     if info["ext"] not in ("mkv", "mka") and thumb_ext not in ("jpg", "jpeg", "png"):
-                        thumb_fp = convertor.convert_thumbnail(thumb_fp, "png")
+                        # Fast in-process PIL conversion (~10 ms) instead of spawning FFmpeg for PNG
+                        jpg_p = _convert_thumb_to_jpeg_in_process(Path(thumb_fp))
+                        if jpg_p is not None:
+                            thumb_fp = str(jpg_p)
+                        else:
+                            convertor = ff_mod.FFmpegThumbnailsConvertorPP(self._downloader)
+                            convertor.fixup_webp(info, idx)
+                            orig_thumb = thumb_fp = info["thumbnails"][idx]["filepath"]
+                            thumb_fp = convertor.convert_thumbnail(thumb_fp, "png")
                     try:
                         if in_process_embed_thumbnail(filename, thumb_fp):
                             to_del = []

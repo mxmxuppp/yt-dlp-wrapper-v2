@@ -113,6 +113,40 @@ def find_closest_opus_stream(
     return (str(best.get("format_id", "bestaudio")), int(best.get("abr") or 128), stream_get_size(best))
 
 
+def find_best_m4a_stream(
+    raw_formats: List[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[int], Optional[int]]:
+    """Finds the best native M4A/MP4A audio-only stream (e.g. YouTube itag 140/141) for lossless remux."""
+    if not isinstance(raw_formats, list):
+        return (None, None, None)
+
+    pure_audio = [
+        f for f in raw_formats
+        if isinstance(f, dict) and stream_has_audio(f) and not stream_has_video(f)
+    ]
+    m4a_candidates = [
+        f for f in pure_audio
+        if str(f.get("ext") or "").lower() == "m4a"
+        or "mp4a" in str(f.get("acodec") or "").lower()
+        or "aac" in str(f.get("acodec") or "").lower()
+    ]
+    if not m4a_candidates:
+        return (None, None, None)
+
+    best = max(
+        m4a_candidates,
+        key=lambda f: (
+            1 if str(f.get("ext") or "").lower() == "m4a" else 0,
+            1 if f.get("is_default_audio") else 0,
+            int(f.get("abr") or f.get("tbr") or 0),
+        ),
+    )
+    fid = str(best.get("format_id") or "").strip()
+    if not fid:
+        return (None, None, None)
+    return (fid, int(best.get("abr") or best.get("tbr") or 128), stream_get_size(best))
+
+
 @dataclass
 class UIStreamOption:
     id: str
@@ -138,6 +172,40 @@ class UIStreamOption:
         return asdict(self)
 
 
+def find_best_m4a_stream(
+    raw_formats: List[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[int], Optional[int]]:
+    """Finds the best native M4A/MP4A audio-only stream (e.g. YouTube itag 140/141) for lossless remux."""
+    if not isinstance(raw_formats, list):
+        return (None, None, None)
+
+    pure_audio = [
+        f for f in raw_formats
+        if isinstance(f, dict) and stream_has_audio(f) and not stream_has_video(f)
+    ]
+    m4a_candidates = [
+        f for f in pure_audio
+        if str(f.get("ext") or "").lower() == "m4a"
+        or "mp4a" in str(f.get("acodec") or "").lower()
+        or "aac" in str(f.get("acodec") or "").lower()
+    ]
+    if not m4a_candidates:
+        return (None, None, None)
+
+    best = max(
+        m4a_candidates,
+        key=lambda f: (
+            1 if str(f.get("ext") or "").lower() == "m4a" else 0,
+            1 if f.get("is_default_audio") else 0,
+            int(f.get("abr") or f.get("tbr") or 0),
+        ),
+    )
+    fid = str(best.get("format_id") or "").strip()
+    if not fid:
+        return (None, None, None)
+    return (fid, int(best.get("abr") or best.get("tbr") or 128), stream_get_size(best))
+
+
 @dataclass
 class ParsedStreamSummary:
     media_id: str
@@ -159,6 +227,7 @@ class ParsedStreamSummary:
     recommended_audio_option: Optional[UIStreamOption] = None
     subtitles_count: int = 0
     chapters_count: int = 0
+    chapters: List[Dict[str, Any]] = field(default_factory=list)
     raw_metadata: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
 
@@ -183,6 +252,7 @@ class ParsedStreamSummary:
             "recommended_audio_option": self.recommended_audio_option.to_dict() if self.recommended_audio_option else None,
             "subtitles_count": self.subtitles_count,
             "chapters_count": self.chapters_count,
+            "chapters": list(self.chapters),
             "errors": list(self.errors),
         }
 
@@ -254,8 +324,50 @@ class StreamParser:
         raw_formats = raw_dict.get("formats") if isinstance(raw_dict.get("formats"), list) else []
         subtitles = raw_dict.get("subtitles") or []
         subtitles_count = len(subtitles) if isinstance(subtitles, (list, dict)) else 0
-        chapters = raw_dict.get("chapters") or []
-        chapters_count = len(chapters) if isinstance(chapters, list) else 0
+        raw_chapters = raw_dict.get("chapters") or []
+        norm_chapters: List[Dict[str, Any]] = []
+        if isinstance(raw_chapters, list):
+            parsed_ch: List[Dict[str, Any]] = []
+            for ch in raw_chapters:
+                if not isinstance(ch, dict):
+                    continue
+                try:
+                    st = max(0.0, float(ch.get("start_time")))
+                except (TypeError, ValueError):
+                    continue
+                et_raw = ch.get("end_time")
+                et: Optional[float] = None
+                if et_raw is not None:
+                    try:
+                        et = float(et_raw)
+                    except (TypeError, ValueError):
+                        et = None
+                parsed_ch.append({
+                    "title": str(ch.get("title") or "").strip(),
+                    "start_time": st,
+                    "end_time": et,
+                })
+            parsed_ch.sort(key=lambda c: c["start_time"])
+            for i, ch in enumerate(parsed_ch):
+                st = ch["start_time"]
+                et = ch["end_time"]
+                if et is None or et <= st:
+                    if i + 1 < len(parsed_ch) and parsed_ch[i + 1]["start_time"] > st:
+                        et = parsed_ch[i + 1]["start_time"]
+                    elif duration > st:
+                        et = float(duration)
+                    else:
+                        et = st
+                if duration > 0:
+                    st = min(st, float(duration))
+                    et = min(et, float(duration))
+                if et > st:
+                    norm_chapters.append({
+                        "title": ch["title"] or f"Глава {i + 1}",
+                        "start_time": round(st, 3),
+                        "end_time": round(et, 3),
+                    })
+        chapters_count = len(norm_chapters)
 
         audio_candidates = [f for f in raw_formats if isinstance(f, dict) and stream_has_audio(f) and not stream_has_video(f)]
         best_audio_fmt: Optional[Dict[str, Any]] = None
@@ -274,9 +386,23 @@ class StreamParser:
         audio_options: List[UIStreamOption] = []
         seen_heights = set()
 
+        def _video_sort_key(f: Dict[str, Any]) -> tuple:
+            h = int(f.get("height") or 0)
+            fps = int(f.get("fps") or 0)
+            vbr = int(f.get("vbr") or 0)
+            vc = str(f.get("vcodec") or "").lower()
+            ext = str(f.get("ext") or "").lower()
+            # When user targets MP4, prefer native MP4/AVC at equal (height, fps) so merging
+            # hits our ~20ms in-process MP4 muxer without container remux overhead.
+            if def_video_fmt == "mp4":
+                container_pref = 2 if ("avc" in vc or "h264" in vc) else (1 if ext == "mp4" else 0)
+            else:
+                container_pref = 0
+            return (h, fps, container_pref, vbr)
+
         video_raw = sorted(
             [f for f in raw_formats if isinstance(f, dict) and stream_has_video(f) and f.get("height")],
-            key=lambda f: (int(f.get("height") or 0), int(f.get("fps") or 0), int(f.get("vbr") or 0)),
+            key=_video_sort_key,
             reverse=True,
         )
 
@@ -335,14 +461,14 @@ class StreamParser:
         for af in sorted(audio_candidates, key=lambda f: int(f.get("abr") or 0), reverse=True):
             abr = int(af.get("abr") or 128)
             ac_str = str(af.get("acodec") or "")
-            cname = "Opus" if "opus" in ac_str.lower() else ("AAC" if "mp4a" in ac_str.lower() else "Audio")
+            cname = "Opus" if "opus" in ac_str.lower() else ("M4A" if "mp4a" in ac_str.lower() else "Audio")
             if (abr, cname) in seen_abrs:
                 continue
             seen_abrs.add((abr, cname))
             f_id = str(af.get("format_id", ""))
             f_sz = stream_get_size(af)
             f_ext = str(af.get("ext") or "m4a")
-            extra_data = {"target_format": "opus" if "opus" in ac_str.lower() else "aac"} if f_ext in ("webm", "mkv") else {}
+            extra_data = {"target_format": "opus" if "opus" in ac_str.lower() else "m4a"} if f_ext in ("webm", "mkv") else {}
             audio_options.append(
                 UIStreamOption(
                     id=f_id,
@@ -414,6 +540,7 @@ class StreamParser:
             recommended_audio_option=recommended_audio,
             subtitles_count=subtitles_count,
             chapters_count=chapters_count,
+            chapters=norm_chapters,
             raw_metadata=raw_dict,
             errors=errors,
         )
@@ -427,7 +554,7 @@ class StreamParser:
                     if "opus" in ac:
                         return "Opus"
                     if "mp4a" in ac or "aac" in ac:
-                        return "AAC"
+                        return "M4A"
                     if "vorbis" in ac:
                         return "Vorbis"
                     if "mp3" in ac:
@@ -505,21 +632,39 @@ class StreamParser:
             },
         )
 
-        aac_est = int((256 * 1000 / 8) * duration_seconds) if duration_seconds > 0 else None
-        aac_label = "AAC (оригинал • best)" if src_label == "AAC" else f"{src_label} → AAC (best)"
-        opt_aac = UIStreamOption(
-            id="audio_aac_256",
-            label=aac_label,
+        m4a_id, m4a_abr, m4a_sz = find_best_m4a_stream(raw_formats)
+        if m4a_id:
+            m4a_src_id = m4a_id
+            m4a_bitrate = m4a_abr or 128
+            m4a_est = m4a_sz if m4a_sz else (
+                int((m4a_bitrate * 1000 / 8) * duration_seconds) if duration_seconds > 0 else None
+            )
+            m4a_sz_str = format_size(m4a_sz) if m4a_sz else (
+                f"~{format_size(m4a_est)}" if m4a_est else "Размер не указан"
+            )
+            m4a_label = "M4A (оригинал • best)"
+            m4a_src_codec = "M4A"
+        else:
+            m4a_src_id = opus_id
+            m4a_bitrate = 256
+            m4a_est = int((256 * 1000 / 8) * duration_seconds) if duration_seconds > 0 else None
+            m4a_sz_str = f"~{format_size(m4a_est)}" if m4a_est else "Размер не указан"
+            m4a_label = "M4A (оригинал • best)" if src_label == "M4A" else f"{src_label} → M4A (best)"
+            m4a_src_codec = src_label
+
+        opt_m4a = UIStreamOption(
+            id="audio_m4a",
+            label=m4a_label,
             type="audio",
-            ext="aac",
-            abr=256,
+            ext="m4a",
+            abr=m4a_bitrate,
             acodec="aac",
-            filesize_bytes=aac_est,
-            filesize_str=f"~{format_size(aac_est)}" if aac_est else "Размер не указан",
-            audio_format_id=opus_id,
+            filesize_bytes=m4a_est,
+            filesize_str=m4a_sz_str,
+            audio_format_id=m4a_src_id,
             has_video=False,
             has_audio=True,
-            extra={"target_format": "aac", "target_bitrate": "256", "source_format_id": opus_id, "source_codec": src_label},
+            extra={"target_format": "m4a", "target_bitrate": "256", "source_format_id": m4a_src_id, "source_codec": m4a_src_codec},
         )
 
         wav_est = int(48000 * 2 * 2 * duration_seconds) if duration_seconds > 0 else None
@@ -553,8 +698,8 @@ class StreamParser:
         clean_def = str(def_audio_fmt or "opus").lower().strip(".")
         opt_opus.is_recommended = (clean_def == "opus")
         opt_mp3.is_recommended = (clean_def == "mp3")
-        opt_aac.is_recommended = (clean_def in ("aac", "m4a"))
+        opt_m4a.is_recommended = (clean_def in ("m4a", "aac"))
         opt_wav.is_recommended = (clean_def == "wav")
         opt_flac.is_recommended = (clean_def == "flac")
 
-        return [opt_opus, opt_mp3, opt_aac, opt_wav, opt_flac]
+        return [opt_opus, opt_mp3, opt_m4a, opt_wav, opt_flac]
