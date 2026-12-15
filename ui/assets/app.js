@@ -48,9 +48,7 @@
     historyEntries: [],
     historyFilter: 'all',
     historyQuery: '',
-    shortcutsReqSeq: 0,
     browsersReqSeq: 0,
-    isPatchingShortcut: false,
     isPinningBrowser: false,
   };
 
@@ -84,7 +82,6 @@
     screenSettingsProxyFilters: document.getElementById('screen-settings-proxy-filters'),
     screenSettingsProxyProfiles: document.getElementById('screen-settings-proxy-profiles'),
     screenSettingsCookhook: document.getElementById('screen-settings-cookhook'),
-    screenSettingsShortcuts: document.getElementById('screen-settings-shortcuts'),
     screenSettingsBrowsers: document.getElementById('screen-settings-browsers'),
     screenSettingsWinint: document.getElementById('screen-settings-winint'),
     screenSettingsUpdates: document.getElementById('screen-settings-updates'),
@@ -95,10 +92,8 @@
     activeDlBanner: document.getElementById('active-dl-banner'),
     btnReturnDl: document.getElementById('btn-return-dl'),
     hintSettings: document.getElementById('hint-settings'),
-    hintCookhook: document.getElementById('hint-cookhook'),
-    hintProxy: document.getElementById('hint-proxy'),
-    hintDir: document.getElementById('hint-dir'),
     hintHistory: document.getElementById('hint-history'),
+    btnCkFixBrowsers: document.getElementById('btn-ck-fix-browsers'),
 
     historyCount: document.getElementById('history-count'),
     btnHistoryClear: document.getElementById('btn-history-clear'),
@@ -138,9 +133,6 @@
     btnTrimReset: document.getElementById('btn-trim-reset'),
     trimTooltip: document.getElementById('trim-tooltip'),
     formatOptionsContainer: document.getElementById('format-options-container'),
-    formatChoiceInput: document.getElementById('format-choice-input'),
-    formatPromptRange: document.getElementById('format-prompt-range'),
-    btnFormatSubmit: document.getElementById('btn-format-submit'),
     btnFormatCancel: document.getElementById('btn-format-cancel'),
 
     downloadingFormatLabel: document.getElementById('downloading-format-label'),
@@ -202,24 +194,17 @@
     btnTmplClear: document.getElementById('btn-tmpl-clear'),
 
     proxyStatusProcess: document.getElementById('proxy-status-process'),
-    btnPxOpenProfiles: document.getElementById('btn-px-open-profiles'),
     proxyStatusNode: document.getElementById('proxy-status-node'),
     proxyStatusPool: document.getElementById('proxy-status-pool'),
     proxyStatusSub: document.getElementById('proxy-status-sub'),
     proxyPingsDisplay: document.getElementById('proxy-pings-display'),
-    proxyStatusShared: document.getElementById('proxy-status-shared'),
-    btnRotateShared: document.getElementById('btn-rotate-shared'),
     btnCopySharedHttp: document.getElementById('btn-copy-shared-http'),
     btnCopySharedSocks: document.getElementById('btn-copy-shared-socks'),
     proxySyncIndicator: document.getElementById('proxy-sync-indicator'),
     btnPxToggle: document.getElementById('btn-px-toggle'),
-    btnPxSharedToggle: document.getElementById('btn-px-shared-toggle'),
-    btnPxSharedPort: document.getElementById('btn-px-shared-port'),
+    valPxSharedPort: document.getElementById('val-px-shared-port'),
     btnDirectYt: document.getElementById('btn-direct-yt'),
     btnDirectYtm: document.getElementById('btn-direct-ytm'),
-    valPxLastSync: document.getElementById('val-px-last-sync'),
-    valPxFiltersSummary: document.getElementById('val-px-filters-summary'),
-    valPxProfilesSummary: document.getElementById('val-px-profiles-summary'),
     rowPxCancelSync: document.getElementById('row-px-cancel-sync'),
 
     pxfActiveNode: document.getElementById('pxf-active-node'),
@@ -244,20 +229,20 @@
     pxpActiveLabel: document.getElementById('pxp-active-label'),
     pxpSharedLabel: document.getElementById('pxp-shared-label'),
     proxyProfilesList: document.getElementById('proxy-profiles-list'),
-    btnPxpNewUrl: document.getElementById('btn-pxp-new-url'),
-    btnPxpNewCustom: document.getElementById('btn-pxp-new-custom'),
-    btnPxpSharedSame: document.getElementById('btn-pxp-shared-same'),
+    btnPxpAdd: document.getElementById('btn-pxp-add'),
 
     customProxiesTitle: document.getElementById('custom-proxies-title'),
     customProxiesTextarea: document.getElementById('custom-proxies-textarea'),
     btnCustomPxSave: document.getElementById('btn-custom-px-save'),
     btnCustomPxImport: document.getElementById('btn-custom-px-import'),
-    btnCustomPxUrlMode: document.getElementById('btn-custom-px-url-mode'),
 
-    ckStatusYt: document.getElementById('ck-status-yt'),
-    ckStatusPinned: document.getElementById('ck-status-pinned'),
-    ckStatusCdp: document.getElementById('ck-status-cdp'),
-    ckStatusSession: document.getElementById('ck-status-session'),
+    ckStatusAccount: document.getElementById('ck-status-account'),
+    ckStatusDateRow: document.getElementById('ck-status-date-row'),
+    ckStatusDate: document.getElementById('ck-status-date'),
+    ckValWebview: document.getElementById('ck-val-webview'),
+    btnCkInlineLogout: document.getElementById('btn-ck-inline-logout'),
+    ckValBrowserAction: document.getElementById('ck-val-browser-action'),
+    ckValBrowserPick: document.getElementById('ck-val-browser-pick'),
     cookhookLogItems: document.getElementById('cookhook-log-items'),
     cookhookAccountCard: document.getElementById('cookhook-account-card'),
     btnAccountCardClose: document.getElementById('btn-account-card-close'),
@@ -272,11 +257,7 @@
     ckAccountCookiesCount: document.getElementById('ck-account-cookies-count'),
     ckAccountExpiry: document.getElementById('ck-account-expiry'),
     ckAccountSource: document.getElementById('ck-account-source'),
-    btnCkRetryRestart: document.getElementById('btn-ck-retry-restart'),
-
-    shortcutsListContainer: document.getElementById('shortcuts-list-container'),
-    btnShortcutsPatchAll: document.getElementById('btn-shortcuts-patch-all'),
-    btnShortcutsRestoreAll: document.getElementById('btn-shortcuts-restore-all'),
+    rowCkLogout: document.getElementById('row-ck-logout'),
 
     browsersListContainer: document.getElementById('browsers-list-container'),
     btnBrowsersRescan: document.getElementById('btn-browsers-rescan'),
@@ -313,6 +294,7 @@
     tuiPromptHint: document.getElementById('tui-prompt-hint'),
     tuiPromptInput: document.getElementById('tui-prompt-input'),
     btnTuiPromptOk: document.getElementById('btn-tui-prompt-ok'),
+    btnTuiPromptExtra: document.getElementById('btn-tui-prompt-extra'),
     btnTuiPromptReset: document.getElementById('btn-tui-prompt-reset'),
     btnTuiPromptCancel: document.getElementById('btn-tui-prompt-cancel'),
 
@@ -342,7 +324,6 @@
     'screen-settings-proxy-profiles': 'screen-settings-proxy',
     'screen-settings-cookhook': 'screen-settings-hub',
     'screen-settings-browsers': 'screen-settings-cookhook',
-    'screen-settings-shortcuts': 'screen-settings-cookhook',
     'screen-settings-winint': 'screen-settings-hub',
     'screen-settings-updates': 'screen-settings-hub',
   };
@@ -444,6 +425,9 @@
       );
       el.subscreenNavBar.classList.toggle('hidden', !showTopBack);
     }
+    if (el.btnCkFixBrowsers) {
+      el.btnCkFixBrowsers.classList.toggle('hidden', screenEl !== el.screenSettingsCookhook);
+    }
 
     // Real-time non-blocking WAAPI fade-in (no fill:'forwards' -> never gets stuck dimmed!)
     if (!silent && prevActive !== screenEl && typeof screenEl.animate === 'function') {
@@ -474,7 +458,6 @@
       el.activeDlBanner.classList.toggle('hidden', !appState.isDownloading);
       if (!silent) setTimeout(() => el.urlInput.focus(), 40);
     } else if (screenEl === el.screenFormat) {
-      if (!silent) setTimeout(() => el.formatChoiceInput.focus(), 40);
       requestAnimationFrame(() => positionTrimPills());
     } else if (screenEl === el.screenHistory) {
       loadHistoryList();
@@ -498,8 +481,6 @@
       loadProxyProfilesState();
     } else if (screenEl === el.screenSettingsCookhook) {
       loadCookhookState();
-    } else if (screenEl === el.screenSettingsShortcuts) {
-      loadShortcutsList();
     } else if (screenEl === el.screenSettingsBrowsers) {
       loadBrowsersList();
     } else if (screenEl === el.screenSettingsWinint) {
@@ -608,10 +589,19 @@
         childrenTotal += rowGap * (visibleCount - 1);
       }
       const minH = _px(cs.minHeight);
-      return Math.max(minH, childrenTotal + pt + pb + bt + bb) + mt + mb;
+      const maxH = parseFloat(cs.maxHeight);
+      let measured = Math.max(minH, childrenTotal + pt + pb + bt + bb);
+      if (Number.isFinite(maxH) && maxH > 0) {
+        measured = Math.min(measured, maxH);
+      }
+      return measured + mt + mb;
     }
 
-    const naturalH = Math.max(node.scrollHeight || 0, node.getBoundingClientRect().height);
+    const maxH = parseFloat(cs.maxHeight);
+    let naturalH = Math.max(node.scrollHeight || 0, node.getBoundingClientRect().height);
+    if (Number.isFinite(maxH) && maxH > 0) {
+      naturalH = Math.min(naturalH, maxH);
+    }
     return naturalH + mt + mb;
   }
 
@@ -777,23 +767,27 @@
     const px = appState.proxy || {};
     const pxHasAny = px.has_any_nodes !== undefined ? px.has_any_nodes : px.has_nodes;
     if (px.is_syncing && px.sync_mode === 'manual' && !px.is_running) {
-      el.badgeProxy.textContent = 'Proxy (SYNC...)';
+      el.badgeProxy.textContent = '...';
       el.badgeProxy.className = 'badge yellow clickable';
+      el.badgeProxy.title = 'Обновление прокси...';
     } else if (!px.enabled) {
-      el.badgeProxy.textContent = 'Proxy (OFF)';
+      el.badgeProxy.textContent = 'Proxy';
       el.badgeProxy.className = 'badge white clickable';
+      el.badgeProxy.title = 'Прокси выключен — открыть настройки';
     } else if (pxHasAny === false || (!px.is_running && px.country === 'NO NODES')) {
-      el.badgeProxy.textContent = 'Proxy (NO NODES)';
+      el.badgeProxy.textContent = 'NO';
       el.badgeProxy.className = 'badge yellow clickable';
+      el.badgeProxy.title = 'Нет рабочих прокси-нод';
     } else if (px.is_running) {
-      const shPart = px.shared_port_active ? ` :${px.shared_port || 10808}` : '';
-      const syncPart = (px.is_syncing && px.sync_mode === 'manual') ? ' SYNC' : '';
       const dispCountry = (px.country && px.country !== 'NO NODES') ? px.country : (px.shared_country || 'ON');
-      el.badgeProxy.textContent = `Proxy (${dispCountry}${shPart}${syncPart})`;
+      el.badgeProxy.textContent = dispCountry;
       el.badgeProxy.className = 'badge green clickable';
+      const shNote = px.shared_port_active ? ` │ общий порт :${px.shared_port || 10808}` : '';
+      el.badgeProxy.title = `Прокси активен: ${dispCountry}${shNote}`;
     } else {
-      el.badgeProxy.textContent = 'Proxy (OFF)';
+      el.badgeProxy.textContent = 'Proxy';
       el.badgeProxy.className = 'badge white clickable';
+      el.badgeProxy.title = 'Прокси остановлен — открыть настройки';
     }
 
     const ck = appState.cookies || {};
@@ -820,7 +814,7 @@
     if (cmd.dir) {
       appState.current_dir = cmd.dir;
       renderHeaderStatus();
-      showToast(`Папка: ${cmd.dir}`, 'info');
+      renderQuickFolders();
     }
     if (cmd.open_settings) {
       showScreen(el.screenSettingsHub);
@@ -840,6 +834,10 @@
 
   window.onWindowHidden = function () {
     cancelAutoCloseTimer();
+    if (appState.pingInterval) {
+      clearInterval(appState.pingInterval);
+      appState.pingInterval = null;
+    }
     closeTuiPrompt();
     closeConfirmModal();
     closeQuickFolderInput();
@@ -859,10 +857,7 @@
   // Header & Footer Navigation
   el.badgeProxy.addEventListener('click', () => openQuickScreen(el.screenSettingsProxy));
   el.badgeYt.addEventListener('click', () => openQuickScreen(el.screenSettingsCookhook));
-  el.hintSettings.addEventListener('click', () => showScreen(el.screenSettingsHub));
-  el.hintCookhook.addEventListener('click', () => openQuickScreen(el.screenSettingsCookhook));
-  el.hintProxy.addEventListener('click', () => openQuickScreen(el.screenSettingsProxy));
-  el.hintDir.addEventListener('click', chooseDirectory);
+  if (el.hintSettings) el.hintSettings.addEventListener('click', () => showScreen(el.screenSettingsHub));
   if (el.hintHistory) el.hintHistory.addEventListener('click', () => showScreen(el.screenHistory));
   el.currentDir.addEventListener('click', chooseDirectory);
   el.btnChangeDir.addEventListener('click', chooseDirectory);
@@ -878,7 +873,6 @@
           appState.quick_folders = res.quick_folders;
         }
         renderQuickFolders();
-        showToast('Папка обновлена', 'ok');
       }
     } catch (e) {
       showToast('Не удалось выбрать папку', 'err');
@@ -957,7 +951,6 @@
         appState.current_dir = res.path;
         el.currentDir.textContent = res.path;
         renderQuickFolders();
-        showToast(`Папка: ${label || formatQuickFolderLabel(res.path)}`, 'ok', 2200);
         return;
       }
       renderQuickFolders();
@@ -972,7 +965,7 @@
           {
             title: 'ПАПКА НЕ НАЙДЕНА',
             yesLabel: '[ Создать папку ]',
-            noLabel: '[ Отмена (Esc) ]',
+            noLabel: '[ Отмена ]',
           }
         );
         return;
@@ -1003,7 +996,7 @@
     appState.quickFolderInputOpen = true;
     el.quickFolderAddWrap.classList.remove('hidden');
     el.btnQuickFolderAdd.classList.add('open');
-    el.btnQuickFolderAdd.title = 'Закрыть поле ввода (Esc)';
+    el.btnQuickFolderAdd.title = 'Закрыть поле ввода';
     el.quickFolderInput.classList.remove('error');
     el.quickFolderInput.value = '';
     setTimeout(() => {
@@ -1063,7 +1056,7 @@
           {
             title: 'СОЗДАНИЕ ПАПКИ',
             yesLabel: '[ Создать и добавить ]',
-            noLabel: '[ Отмена (Esc) ]',
+            noLabel: '[ Отмена ]',
           }
         );
         return;
@@ -1155,28 +1148,12 @@
     if (e.key === 'Enter') {
       e.preventDefault();
       submitUrl(e.shiftKey, null);
-    } else if (!el.urlInput.value.trim()) {
-      if (e.key === '1') { e.preventDefault(); showScreen(el.screenSettingsHub); }
-      else if (e.key === '2') { e.preventDefault(); openQuickScreen(el.screenSettingsCookhook); }
-      else if (e.key === '3') { e.preventDefault(); openQuickScreen(el.screenSettingsProxy); }
-      else if (e.key === '4') { e.preventDefault(); chooseDirectory(); }
-      else if (e.key === '5') { e.preventDefault(); showScreen(el.screenHistory); }
     }
   });
 
   async function submitUrl(autoDownload, forcedMode) {
     const rawVal = el.urlInput.value.trim();
     if (!rawVal) return;
-
-    if (rawVal === '1') { el.urlInput.value = ''; showScreen(el.screenSettingsHub); return; }
-    if (rawVal === '2') { el.urlInput.value = ''; openQuickScreen(el.screenSettingsCookhook); return; }
-    if (rawVal === '3') { el.urlInput.value = ''; openQuickScreen(el.screenSettingsProxy); return; }
-    if (rawVal === '4') { el.urlInput.value = ''; chooseDirectory(); return; }
-    if (rawVal === '5') { el.urlInput.value = ''; showScreen(el.screenHistory); return; }
-    if (['q', 'exit', 'quit'].includes(rawVal.toLowerCase())) {
-      window.pywebview.api.window_hide();
-      return;
-    }
 
     const mySeq = ++appState.activeScrapeSeq;
     resetTrimState();
@@ -2243,11 +2220,8 @@
       el.formatOptionsContainer.appendChild(grp);
     }
 
-    const total = idx - 1;
     appState.defaultOptionIdx = recIdx;
     appState.selectedOptionIdx = recIdx;
-    el.formatPromptRange.textContent = `[1-${total}, Enter для #${recIdx}, 0 для отмены]`;
-    el.formatChoiceInput.value = '';
     highlightSelectedRow(recIdx);
     updateFormatDynamicSizes();
   }
@@ -2266,7 +2240,7 @@
     const row = document.createElement('div');
     row.className = 'format-row';
     row.setAttribute('data-idx', idx);
-    row.innerHTML = `<span class="format-row-num">  ${idx}.</span><span class="format-row-label"></span>`;
+    row.innerHTML = `<span class="format-row-label"></span>`;
     const labelEl = row.querySelector('.format-row-label');
     labelEl.textContent = opt.label;
 
@@ -2335,7 +2309,7 @@
     const row = document.createElement('div');
     row.className = 'format-row format-row-compact';
     row.setAttribute('data-idx', idx);
-    row.innerHTML = `<span class="format-row-num">  ${idx}.</span><span class="format-row-label"></span>`;
+    row.innerHTML = `<span class="format-row-label"></span>`;
     const labelEl = row.querySelector('.format-row-label');
 
     if (prefixText) {
@@ -2473,39 +2447,7 @@
     }
   }
 
-  el.btnFormatSubmit.addEventListener('click', () => {
-    const val = el.formatChoiceInput.value.trim();
-    chooseFormatIndex(val ? parseInt(val, 10) : appState.defaultOptionIdx);
-  });
-  el.btnFormatCancel.addEventListener('click', () => showScreen(el.screenInput));
-
-  el.formatChoiceInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      const val = el.formatChoiceInput.value.trim();
-      chooseFormatIndex(val ? parseInt(val, 10) : appState.selectedOptionIdx);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      showScreen(el.screenInput);
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      const total = Object.keys(appState.optionsMap).length;
-      if (appState.selectedOptionIdx < total) {
-        appState.selectedOptionIdx++;
-        highlightSelectedRow(appState.selectedOptionIdx);
-      }
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (appState.selectedOptionIdx > 1) {
-        appState.selectedOptionIdx--;
-        highlightSelectedRow(appState.selectedOptionIdx);
-      }
-    } else if (e.key === 'ArrowLeft' && !el.formatChoiceInput.value) {
-      if (stepSelectedRowChip(-1)) e.preventDefault();
-    } else if (e.key === 'ArrowRight' && !el.formatChoiceInput.value) {
-      if (stepSelectedRowChip(1)) e.preventDefault();
-    }
-  });
+  if (el.btnFormatCancel) el.btnFormatCancel.addEventListener('click', () => showScreen(el.screenInput));
 
   // --------------------------------------------------------------------------
   // Screen 4: Download Execution & Active Download Guard
@@ -3094,6 +3036,86 @@
   }
 
   // Proxy Settings (Dual-Lane + Multi-Profile)
+  const FLAG_STRIPES_H = {
+    RU: ['#ffffff', '#0039a6', '#d52b1e'],
+    DE: ['#111111', '#dd0000', '#ffce00'],
+    NL: ['#ae1c28', '#ffffff', '#21468b'],
+    PL: ['#ffffff', '#dc143c'],
+    UA: ['#005bbb', '#ffd500'],
+    AT: ['#ed2939', '#ffffff', '#ed2939'],
+    EE: ['#0072ce', '#111111', '#ffffff'],
+    LT: ['#fdb913', '#006a44', '#c1272d'],
+    LV: ['#9e3039', '#ffffff', '#9e3039'],
+    BG: ['#ffffff', '#00966e', '#d62612'],
+    AM: ['#d90012', '#0033a0', '#f2a800'],
+    AZ: ['#00b5e2', '#ef3340', '#509e2f'],
+    UZ: ['#1eb53a', '#ffffff', '#0099b5'],
+    IN: ['#ff9933', '#ffffff', '#138808'],
+    HU: ['#ce2939', '#ffffff', '#477050'],
+    ES: ['#aa151b', '#f1bf00', '#aa151b'],
+    ID: ['#ce1126', '#ffffff'],
+    SG: ['#ef3340', '#ffffff'],
+    LU: ['#ed2939', '#ffffff', '#00a1de'],
+  };
+  const FLAG_STRIPES_V = {
+    FR: ['#002395', '#ffffff', '#ed2939'],
+    IT: ['#009246', '#ffffff', '#ce2b37'],
+    IE: ['#169b62', '#ffffff', '#ff883e'],
+    RO: ['#002b7f', '#fcd116', '#ce1126'],
+    MD: ['#0046ae', '#ffd200', '#cc092f'],
+    BE: ['#111111', '#fdda24', '#ef3340'],
+    CA: ['#ff0000', '#ffffff', '#ff0000'],
+    MX: ['#006847', '#ffffff', '#ce1126'],
+    PT: ['#006600', '#ff0000', '#ff0000'],
+  };
+  const FLAG_CUSTOM = {
+    US: '<rect width="16" height="11" fill="#ffffff"/><rect y="0" width="16" height="1.6" fill="#b22234"/><rect y="3.1" width="16" height="1.6" fill="#b22234"/><rect y="6.2" width="16" height="1.6" fill="#b22234"/><rect y="9.4" width="16" height="1.6" fill="#b22234"/><rect width="7" height="6" fill="#3c3b6e"/>',
+    GB: '<rect width="16" height="11" fill="#012169"/><path d="M0 0l16 11M16 0L0 11" stroke="#fff" stroke-width="2.2"/><path d="M0 0l16 11M16 0L0 11" stroke="#c8102e" stroke-width="1"/><path d="M8 0v11M0 5.5h16" stroke="#fff" stroke-width="3.2"/><path d="M8 0v11M0 5.5h16" stroke="#c8102e" stroke-width="1.8"/>',
+    FI: '<rect width="16" height="11" fill="#ffffff"/><rect x="4.5" y="0" width="2.8" height="11" fill="#003580"/><rect x="0" y="4.1" width="16" height="2.8" fill="#003580"/>',
+    SE: '<rect width="16" height="11" fill="#006aa7"/><rect x="4.5" y="0" width="2.5" height="11" fill="#fecc00"/><rect x="0" y="4.2" width="16" height="2.5" fill="#fecc00"/>',
+    NO: '<rect width="16" height="11" fill="#ba0c2f"/><rect x="4.2" y="0" width="3.2" height="11" fill="#ffffff"/><rect x="0" y="3.9" width="16" height="3.2" fill="#ffffff"/><rect x="5" y="0" width="1.6" height="11" fill="#00205b"/><rect x="0" y="4.7" width="16" height="1.6" fill="#00205b"/>',
+    DK: '<rect width="16" height="11" fill="#c60c30"/><rect x="4.5" y="0" width="2" height="11" fill="#ffffff"/><rect x="0" y="4.5" width="16" height="2" fill="#ffffff"/>',
+    CH: '<rect width="16" height="11" fill="#d52b1e"/><rect x="7" y="2.5" width="2" height="6" fill="#ffffff"/><rect x="5" y="4.5" width="6" height="2" fill="#ffffff"/>',
+    JP: '<rect width="16" height="11" fill="#ffffff"/><circle cx="8" cy="5.5" r="3" fill="#bc002d"/>',
+    KR: '<rect width="16" height="11" fill="#ffffff"/><circle cx="8" cy="5.5" r="2.7" fill="#cd2e3a"/><path d="M5.3 5.5a2.7 2.7 0 0 0 5.4 0z" fill="#0047a0"/>',
+    TR: '<rect width="16" height="11" fill="#e30a17"/><circle cx="6.8" cy="5.5" r="2.6" fill="#ffffff"/><circle cx="7.6" cy="5.5" r="2.0" fill="#e30a17"/><circle cx="9.8" cy="5.5" r="0.9" fill="#ffffff"/>',
+    KZ: '<rect width="16" height="11" fill="#00afca"/><circle cx="8" cy="5.5" r="2.3" fill="#fec50c"/>',
+    CZ: '<rect width="16" height="5.5" fill="#ffffff"/><rect y="5.5" width="16" height="5.5" fill="#d7141a"/><polygon points="0,0 7.5,5.5 0,11" fill="#11457e"/>',
+    SK: '<rect width="16" height="3.7" fill="#ffffff"/><rect y="3.7" width="16" height="3.7" fill="#0b4ea2"/><rect y="7.4" width="16" height="3.6" fill="#ee1c25"/><rect x="3.5" y="3.3" width="3" height="4.4" fill="#ee1c25" stroke="#fff" stroke-width="0.6"/>',
+    GE: '<rect width="16" height="11" fill="#ffffff"/><rect x="7" y="0" width="2" height="11" fill="#ff0000"/><rect x="0" y="4.5" width="16" height="2" fill="#ff0000"/>',
+    BR: '<rect width="16" height="11" fill="#009c3b"/><polygon points="8,1.5 14,5.5 8,9.5 2,5.5" fill="#ffdf00"/><circle cx="8" cy="5.5" r="2" fill="#002776"/>',
+    AU: '<rect width="16" height="11" fill="#00008b"/><rect width="7" height="5.5" fill="#012169"/><path d="M3.5 0v5.5M0 2.75h7" stroke="#fff" stroke-width="1.4"/><path d="M3.5 0v5.5M0 2.75h7" stroke="#c8102e" stroke-width="0.7"/><circle cx="12" cy="7.5" r="0.8" fill="#fff"/><circle cx="12.5" cy="3.5" r="0.7" fill="#fff"/>',
+    NZ: '<rect width="16" height="11" fill="#00247d"/><rect width="7" height="5.5" fill="#012169"/><path d="M3.5 0v5.5M0 2.75h7" stroke="#fff" stroke-width="1.4"/><path d="M3.5 0v5.5M0 2.75h7" stroke="#cc142b" stroke-width="0.7"/><circle cx="12" cy="7.5" r="0.8" fill="#cc142b"/><circle cx="12.5" cy="3.5" r="0.7" fill="#cc142b"/>',
+    HK: '<rect width="16" height="11" fill="#de2910"/><circle cx="8" cy="5.5" r="2.2" fill="#ffffff"/>',
+    TW: '<rect width="16" height="11" fill="#fe0000"/><rect width="8" height="5.5" fill="#000095"/><circle cx="4" cy="2.75" r="1.4" fill="#ffffff"/>',
+    GR: '<rect width="16" height="11" fill="#0d5eaf"/><rect y="2" width="16" height="1.5" fill="#fff"/><rect y="5" width="16" height="1.5" fill="#fff"/><rect y="8" width="16" height="1.5" fill="#fff"/><rect width="6.5" height="6.5" fill="#0d5eaf"/><path d="M3.25 0v6.5M0 3.25h6.5" stroke="#fff" stroke-width="1.3"/>',
+    IL: '<rect width="16" height="11" fill="#ffffff"/><rect y="1.4" width="16" height="1.5" fill="#0038b8"/><rect y="8.1" width="16" height="1.5" fill="#0038b8"/><polygon points="8,3.6 9.8,6.7 6.2,6.7" fill="none" stroke="#0038b8" stroke-width="0.7"/><polygon points="8,7.4 9.8,4.3 6.2,4.3" fill="none" stroke="#0038b8" stroke-width="0.7"/>',
+    AE: '<rect width="16" height="3.7" fill="#00732f"/><rect y="3.7" width="16" height="3.7" fill="#ffffff"/><rect y="7.4" width="16" height="3.6" fill="#111111"/><rect width="4.2" height="11" fill="#ff0000"/>',
+  };
+
+  function buildCountryFlagSvg(rawCode) {
+    const cc = String(rawCode || '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(cc) || cc === 'XX') return null;
+    let inner = FLAG_CUSTOM[cc];
+    if (!inner && FLAG_STRIPES_H[cc]) {
+      const cols = FLAG_STRIPES_H[cc];
+      const h = 11 / cols.length;
+      inner = cols.map((c, i) => `<rect y="${(i * h).toFixed(2)}" width="16" height="${(h + 0.1).toFixed(2)}" fill="${c}"/>`).join('');
+    } else if (!inner && FLAG_STRIPES_V[cc]) {
+      const cols = FLAG_STRIPES_V[cc];
+      const w = 16 / cols.length;
+      inner = cols.map((c, i) => `<rect x="${(i * w).toFixed(2)}" width="${(w + 0.1).toFixed(2)}" height="11" fill="${c}"/>`).join('');
+    }
+    if (!inner) return null;
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'px-flag-svg');
+    svg.setAttribute('viewBox', '0 0 16 11');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.innerHTML = inner;
+    return svg;
+  }
+
   async function loadProxyState() {
     renderProxyUI(await window.pywebview.api.get_proxy_state());
   }
@@ -3104,52 +3126,54 @@
 
     const hasAnyNodes = s.has_any_nodes !== undefined ? s.has_any_nodes : s.has_nodes;
     if (!s.enabled) {
-      el.proxyStatusProcess.textContent = '[Отключен]';
+      el.proxyStatusProcess.textContent = 'Отключен';
       el.proxyStatusProcess.className = 'dim-text';
     } else if (!hasAnyNodes) {
-      el.proxyStatusProcess.textContent = '[NO NODES]';
+      el.proxyStatusProcess.textContent = 'Нет нод';
       el.proxyStatusProcess.className = 'yellow-text';
     } else if (s.is_running) {
-      el.proxyStatusProcess.textContent = s.has_nodes ? '[Активен]' : '[Только 10808]';
-      el.proxyStatusProcess.className = s.has_nodes ? 'green-text' : 'yellow-text';
+      el.proxyStatusProcess.textContent = 'Включен';
+      el.proxyStatusProcess.className = 'green-text';
     } else {
-      el.proxyStatusProcess.textContent = '[Остановлен]';
+      el.proxyStatusProcess.textContent = 'Остановлен';
       el.proxyStatusProcess.className = 'dim-text';
     }
 
-    const shortName = (raw, maxLen = 22) => {
-      const txt = String(raw || 'Основной');
-      return txt.length > maxLen ? `${txt.slice(0, maxLen - 1)}…` : txt;
-    };
-    if (el.btnPxOpenProfiles) {
-      el.btnPxOpenProfiles.textContent = `[${shortName(s.active_profile_name, 22)}]`;
-      el.btnPxOpenProfiles.title = `Профиль: ${s.active_profile_name || 'Основной'} — нажмите для управления [P]`;
-    }
-
+    el.proxyStatusNode.innerHTML = '';
     if (s.has_nodes) {
-      const spSuffix = s.node_speed_label ? ` │ ${s.node_speed_label}` : '';
-      el.proxyStatusNode.textContent = `${s.country} (${s.node_tag || '-'})${spSuffix}`;
+      const cc = String(s.country || '').trim();
+      const tag = String(s.node_tag || '-').trim();
+      const flagSvg = buildCountryFlagSvg(cc);
+      if (flagSvg) el.proxyStatusNode.appendChild(flagSvg);
+      el.proxyStatusNode.appendChild(document.createTextNode(`${cc} (${tag})`));
+      el.proxyStatusNode.className = 'px-node-val white-text';
     } else {
-      el.proxyStatusNode.textContent = 'NO NODES';
+      el.proxyStatusNode.textContent = 'Нет нод';
+      el.proxyStatusNode.className = 'px-node-val dim-text';
     }
 
-    const totalW = Number(s.working_nodes || 0);
-    const healthyW = s.healthy_nodes != null ? Number(s.healthy_nodes) : totalW;
-    el.proxyStatusPool.textContent = totalW > 0 ? `${totalW} (здоровых: ${healthyW})` : '0';
-    el.proxyStatusSub.textContent = s.sub_display || s.subscription_url || '';
-    updateToggleBtn(el.btnPxToggle, s.enabled);
+    el.proxyStatusPool.textContent = String(Number(s.working_nodes || 0));
+    el.proxyStatusSub.textContent = s.active_profile_name || 'Основной';
+
+    if (el.btnPxToggle) {
+      el.btnPxToggle.textContent = s.enabled ? 'ON' : 'OFF';
+      el.btnPxToggle.className = `px-onoff ${s.enabled ? 'green-text' : 'dim-text'}`;
+    }
 
     const d = s.direct || {};
-    el.btnDirectYt.textContent = `[YT: ${d.youtube ? 'ВКЛ' : 'ВЫКЛ'}]`;
-    el.btnDirectYt.className = `bracket-btn ${d.youtube ? 'green' : 'dim-text'}`;
-    el.btnDirectYtm.textContent = `[YTM: ${d.youtube_music ? 'ВКЛ' : 'ВЫКЛ'}]`;
-    el.btnDirectYtm.className = `bracket-btn ${d.youtube_music ? 'green' : 'dim-text'}`;
+    if (el.btnDirectYt) {
+      el.btnDirectYt.textContent = 'YT';
+      el.btnDirectYt.className = `px-direct-chip${d.youtube ? ' active' : ''}`;
+    }
+    if (el.btnDirectYtm) {
+      el.btnDirectYtm.textContent = 'YTM';
+      el.btnDirectYtm.className = `px-direct-chip${d.youtube_music ? ' active' : ''}`;
+    }
 
-    el.valPxLastSync.textContent = s.last_synced_at || 'Не обновлялась';
     const isManualSync = Boolean(s.is_syncing && s.sync_mode !== 'background');
     const isBgSync = Boolean(s.is_syncing && s.sync_mode === 'background');
     if (isBgSync) {
-      el.proxySyncIndicator.textContent = '[~] Тихое фоновое обновление профиля (порты активны)...';
+      el.proxySyncIndicator.textContent = '[~] Тихое фоновое обновление профиля...';
       el.proxySyncIndicator.className = 'sync-banner dim-text';
       el.rowPxCancelSync.classList.add('hidden');
     } else if (isManualSync) {
@@ -3163,60 +3187,28 @@
     const spEnabled = !!s.shared_port_enabled;
     const spPort = s.shared_port || 10808;
     const spActive = !!s.shared_port_active;
-    updateToggleBtn(el.btnPxSharedToggle, spEnabled);
-    el.btnPxSharedPort.textContent = `[Порт: ${spPort}]`;
-
-    if (spActive) {
-      const shC = s.shared_country || '?';
-      const ytmTag = s.shared_ytm_verified ? ' YTM OK' : '';
-      const profTag = (s.shared_profile_id && s.effective_shared_profile_name)
-        ? ` [${s.effective_shared_profile_name}]`
-        : '';
-      el.proxyStatusShared.textContent = `127.0.0.1:${spPort} │ ${shC}${ytmTag}${profTag}`;
-      el.proxyStatusShared.className = 'green-text';
-    } else if (spEnabled) {
-      el.proxyStatusShared.textContent = `127.0.0.1:${spPort} [Ожидает прокси]`;
-      el.proxyStatusShared.className = 'yellow-text';
-    } else {
-      el.proxyStatusShared.textContent = '[Выключен]';
-      el.proxyStatusShared.className = 'dim-text';
-    }
-    if (el.btnRotateShared) el.btnRotateShared.classList.toggle('hidden', !spActive);
-    el.btnCopySharedHttp.classList.toggle('hidden', !spEnabled);
-    el.btnCopySharedSocks.classList.toggle('hidden', !spEnabled);
-
-    if (el.valPxFiltersSummary) {
-      const f = s.filters || {};
-      const lat = Number(f.max_latency_ms || 1500);
-      const deepNames = [];
-      if (f.check_ytm_next) deepNames.push('next');
-      if (f.check_ytm_song) deepNames.push('song');
-      if (f.check_ytm_videoplayback) deepNames.push('playback');
-      if (f.check_ytm_region) deepNames.push('region');
-      if (f.check_ytm_browse) deepNames.push('browse');
-      if (deepNames.length > 0) {
-        el.valPxFiltersSummary.textContent = `${lat}ms │ + ${deepNames.join(', ')}`;
-        el.valPxFiltersSummary.className = 'cyan-text';
+    if (el.valPxSharedPort) {
+      if (spEnabled) {
+        el.valPxSharedPort.textContent = String(spPort);
+        el.valPxSharedPort.className = `px-port-val ${spActive ? 'green-text' : 'yellow-text'}`;
       } else {
-        el.valPxFiltersSummary.textContent = `Базовые (${lat}ms)`;
-        el.valPxFiltersSummary.className = 'dim-text';
+        el.valPxSharedPort.textContent = 'Выкл';
+        el.valPxSharedPort.className = 'px-port-val dim-text';
       }
     }
-
-    if (el.valPxProfilesSummary) {
-      const profs = Array.isArray(s.profiles) ? s.profiles : [];
-      const count = profs.length || 1;
-      const shNote = (s.shared_profile_id && s.effective_shared_profile_name)
-        ? ` │ 10808: ${shortName(s.effective_shared_profile_name, 16)}`
-        : '';
-      el.valPxProfilesSummary.textContent = `${shortName(s.active_profile_name, 22)} (${count})${shNote}`;
-      el.valPxProfilesSummary.title = s.active_profile_name || 'Основной';
+    if (el.btnCopySharedHttp) {
+      el.btnCopySharedHttp.classList.toggle('muted', !spEnabled);
+      el.btnCopySharedHttp.title = `Скопировать http://127.0.0.1:${spPort}`;
+    }
+    if (el.btnCopySharedSocks) {
+      el.btnCopySharedSocks.classList.toggle('muted', !spEnabled);
+      el.btnCopySharedSocks.title = `Скопировать socks5://127.0.0.1:${spPort}`;
     }
   }
 
   function startPingPolling() {
     triggerPingCheck();
-    if (!appState.pingInterval) appState.pingInterval = setInterval(triggerPingCheck, 8000);
+    if (!appState.pingInterval) appState.pingInterval = setInterval(triggerPingCheck, 1000);
   }
   async function triggerPingCheck() {
     if (appState.pingInFlight) return;
@@ -3235,12 +3227,6 @@
     }
   }
 
-  if (el.btnPxOpenProfiles) {
-    el.btnPxOpenProfiles.addEventListener('click', (e) => {
-      e.stopPropagation();
-      showScreen(el.screenSettingsProxyProfiles);
-    });
-  }
   const rowPxProfiles = document.getElementById('row-px-profiles');
   if (rowPxProfiles) rowPxProfiles.addEventListener('click', () => showScreen(el.screenSettingsProxyProfiles));
 
@@ -3250,28 +3236,10 @@
     if (r.state) renderProxyUI(r.state);
     triggerPingCheck();
   });
-  if (el.btnRotateShared) {
-    el.btnRotateShared.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const r = await window.pywebview.api.rotate_node('shared');
-      if (r && r.state) renderProxyUI(r.state);
-      if (r && r.country) showToast(`Порт 10808 переключен: ${r.country}`, 'ok');
-      triggerPingCheck();
-    });
-  }
   document.getElementById('row-px-region').addEventListener('click', async () => {
     const r = await window.pywebview.api.cycle_region('download');
     if (r.state) renderProxyUI(r.state);
     triggerPingCheck();
-  });
-  document.getElementById('row-px-source').addEventListener('click', async () => {
-    const cur = await window.pywebview.api.get_proxy_state();
-    showTuiPrompt('URL ПОДПИСКИ ПРОКСИ', 'Введите ссылку на Clash YAML / Base64 подписку:', cur.subscription_url || '', false, async (v) => {
-      if (!v) return;
-      const r = await window.pywebview.api.set_proxy_source('url', v);
-      if (r.state) renderProxyUI(r.state);
-      showToast('URL подписки сохранен', 'ok');
-    });
   });
   el.btnDirectYt.addEventListener('click', async (e) => {
     e.stopPropagation();
@@ -3285,7 +3253,7 @@
   async function triggerManualProxySync(profileId = null, profileName = '') {
     appState.syncingProfileLabel = profileName || '';
     const pTag = appState.syncingProfileLabel ? `«${appState.syncingProfileLabel}» · ` : '';
-    el.proxySyncIndicator.textContent = `[~] ${pTag}Запуск обновления пула прокси (без обрыва портов)...`;
+    el.proxySyncIndicator.textContent = `[~] ${pTag}Запуск обновления пула прокси...`;
     el.proxySyncIndicator.className = 'sync-banner yellow-text';
     el.rowPxCancelSync.classList.remove('hidden');
     const r = await window.pywebview.api.start_proxy_sync(profileId);
@@ -3303,11 +3271,6 @@
     if (r.state) renderProxyUI(r.state);
     showToast('Синхронизация отменена', 'info');
   });
-  document.getElementById('row-px-custom').addEventListener('click', () => {
-    appState.editingCustomProfileId = null;
-    appState.editingCustomProfileName = (appState.proxyStateCache && appState.proxyStateCache.active_profile_name) || '';
-    showScreen(el.screenSettingsCustomProxies);
-  });
   const rowPxFilters = document.getElementById('row-px-filters');
   if (rowPxFilters) rowPxFilters.addEventListener('click', () => {
     appState.editingFiltersProfileId = null;
@@ -3315,35 +3278,56 @@
     showScreen(el.screenSettingsProxyFilters);
   });
   document.getElementById('row-px-shared').addEventListener('click', async () => {
-    const r = await window.pywebview.api.toggle_shared_proxy_port();
-    if (r.state) renderProxyUI(r.state);
-    if (!r.success && r.error) {
-      showToast(r.error, 'err');
-    } else if (r.state) {
-      const msg = r.state.shared_port_enabled
-        ? `Общий порт 127.0.0.1:${r.state.shared_port} включен`
-        : 'Общий системный порт выключен';
-      showToast(msg, 'ok');
-    }
-  });
-  el.btnPxSharedPort.addEventListener('click', async (e) => {
-    e.stopPropagation();
     const cur = await window.pywebview.api.get_proxy_state();
+    const isEnabled = Boolean(cur && cur.shared_port_enabled);
     const curPort = String((cur && cur.shared_port) || 10808);
     showTuiPrompt(
       'ОБЩИЙ СИСТЕМНЫЙ ПОРТ (HTTP / SOCKS5)',
-      'Введите номер порта 1024-65535 (по умолчанию 10808):',
+      isEnabled
+        ? `Порт 1024–65535 (активен 127.0.0.1:${curPort}):`
+        : 'Введите порт 1024–65535 (по умолчанию 10808):',
       curPort,
-      true,
+      false,
       async (v) => {
-        if (!v) return;
-        const r = await window.pywebview.api.set_shared_proxy_port(v);
-        if (r.state) renderProxyUI(r.state);
-        showToast(
-          r.success ? `Порт установлен: 127.0.0.1:${r.state.shared_port}` : (r.error || 'Недопустимый порт'),
-          r.success ? 'ok' : 'err'
-        );
-      }
+        const targetPort = (v || curPort).trim();
+        if (targetPort && targetPort !== curPort) {
+          const rPort = await window.pywebview.api.set_shared_proxy_port(targetPort);
+          if (rPort && rPort.state) renderProxyUI(rPort.state);
+          if (!rPort || !rPort.success) {
+            showToast((rPort && rPort.error) || 'Недопустимый порт', 'err');
+            return;
+          }
+        }
+        if (!isEnabled) {
+          const rTog = await window.pywebview.api.toggle_shared_proxy_port();
+          if (rTog && rTog.state) renderProxyUI(rTog.state);
+          if (rTog && !rTog.success && rTog.error) {
+            showToast(rTog.error, 'err');
+          } else {
+            showToast(`Общий порт 127.0.0.1:${targetPort} включен`, 'ok');
+          }
+        } else if (targetPort !== curPort) {
+          showToast(`Порт установлен: 127.0.0.1:${targetPort}`, 'ok');
+        }
+      },
+      isEnabled
+        ? {
+            okLabel: '[ Сохранить ]',
+            okClass: 'bracket-btn cyan',
+            extraAction: {
+              label: '[ Выключить ]',
+              className: 'bracket-btn red',
+              onClick: async () => {
+                const rTog = await window.pywebview.api.toggle_shared_proxy_port();
+                if (rTog && rTog.state) renderProxyUI(rTog.state);
+                showToast('Общий порт выключен', 'info');
+              },
+            },
+          }
+        : {
+            okLabel: '[ Включить ]',
+            okClass: 'bracket-btn green',
+          }
     );
   });
   el.btnCopySharedHttp.addEventListener('click', async (e) => {
@@ -3666,9 +3650,6 @@
         ? `${state.effective_shared_profile_name || '?'} (выделенный, ${state.shared_country || 'OFF'})`
         : `${state.active_profile_name || 'Основной'} (как активный, отд. нода: ${state.shared_country || 'OFF'})`;
     }
-    if (el.btnPxpSharedSame) {
-      el.btnPxpSharedSame.classList.toggle('hidden', !dedicatedShared);
-    }
 
     el.proxyProfilesList.innerHTML = '';
     if (profiles.length === 0) {
@@ -3677,20 +3658,21 @@
       return;
     }
 
-    profiles.forEach((p, idx) => {
+    profiles.forEach((p) => {
       const item = document.createElement('div');
       item.className = 'profile-item' + (p.is_active ? ' active-dl' : '');
+      item.title = 'Нажмите, чтобы редактировать ссылки этого профиля';
+      item.addEventListener('click', () => {
+        appState.editingCustomProfileId = p.id;
+        appState.editingCustomProfileName = p.name || '';
+        openQuickScreen(el.screenSettingsCustomProxies);
+      });
 
       const top = document.createElement('div');
       top.className = 'profile-item-top';
 
       const nameWrap = document.createElement('div');
       nameWrap.className = 'profile-item-name-wrap';
-
-      const numEl = document.createElement('span');
-      numEl.className = 'cyan-text';
-      numEl.textContent = `[${idx + 1}]`;
-      nameWrap.appendChild(numEl);
 
       const nameEl = document.createElement('span');
       nameEl.className = 'profile-item-name';
@@ -3737,10 +3719,9 @@
 
       const meta = document.createElement('span');
       meta.className = 'profile-item-meta';
-      meta.textContent = p.source_type === 'custom'
-        ? 'Свой список (в реестре)'
-        : (p.subscription_url || 'URL подписки');
-      meta.title = p.subscription_url || '';
+      const srcPreview = p.sources_preview || (p.source_type === 'custom' ? 'Список ссылок' : (p.subscription_url || 'Пустой список'));
+      meta.textContent = srcPreview;
+      meta.title = srcPreview;
 
       const actions = document.createElement('div');
       actions.className = 'profile-item-actions';
@@ -3751,7 +3732,8 @@
         btnAct.className = 'bracket-btn cyan';
         btnAct.textContent = '[12211]';
         btnAct.title = 'Выбрать активным профилем для загрузок (12211)';
-        btnAct.addEventListener('click', async () => {
+        btnAct.addEventListener('click', async (e) => {
+          e.stopPropagation();
           const r = await window.pywebview.api.set_active_proxy_profile(p.id);
           if (r && r.state) {
             renderProxyUI(r.state);
@@ -3766,11 +3748,12 @@
       const btnSh = document.createElement('button');
       btnSh.type = 'button';
       btnSh.className = isPinnedDedicated ? 'bracket-btn yellow' : 'bracket-btn green';
-      btnSh.textContent = isPinnedDedicated ? '[Откр.10808]' : '[10808]';
+      btnSh.textContent = '10808';
       btnSh.title = isPinnedDedicated
         ? 'Открепить от порта 10808 (следовать за активным профилем)'
         : 'Закрепить этот профиль за портом 10808 (YouTube Music)';
-      btnSh.addEventListener('click', async () => {
+      btnSh.addEventListener('click', async (e) => {
+        e.stopPropagation();
         const target = isPinnedDedicated ? '' : p.id;
         const r = await window.pywebview.api.set_shared_proxy_profile(target);
         if (r && r.state) {
@@ -3788,53 +3771,25 @@
 
       const btnSync = document.createElement('button');
       btnSync.type = 'button';
-      btnSync.className = 'bracket-btn';
-      btnSync.textContent = '[Обн.]';
-      btnSync.title = 'Быстро обновить пул этого профиля';
-      btnSync.addEventListener('click', () => {
+      btnSync.className = 'profile-icon-btn';
+      btnSync.innerHTML = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 6.5A5.2 5.2 0 0 0 3.5 5"/><path d="M3 2.5V5.5h3"/><path d="M3 9.5A5.2 5.2 0 0 0 12.5 11"/><path d="M13 13.5v-3h-3"/></svg>';
+      btnSync.title = 'Обновить пул этого профиля';
+      btnSync.setAttribute('aria-label', 'Обновить пул');
+      btnSync.addEventListener('click', (e) => {
+        e.stopPropagation();
         showScreen(el.screenSettingsProxy);
         setTimeout(() => triggerManualProxySync(p.id, p.name || ''), 60);
       });
       actions.appendChild(btnSync);
 
-      const btnEditSrc = document.createElement('button');
-      btnEditSrc.type = 'button';
-      btnEditSrc.className = 'bracket-btn dim-text';
-      btnEditSrc.textContent = p.source_type === 'custom' ? '[Список]' : '[URL]';
-      btnEditSrc.title = p.source_type === 'custom'
-        ? 'Редактировать свой список прокси этого профиля'
-        : 'Изменить URL подписки этого профиля';
-      btnEditSrc.addEventListener('click', () => {
-        if (p.source_type === 'custom') {
-          appState.editingCustomProfileId = p.id;
-          appState.editingCustomProfileName = p.name || '';
-          openQuickScreen(el.screenSettingsCustomProxies);
-        } else {
-          showTuiPrompt(
-            `URL ПОДПИСКИ — ${p.name || p.id}`,
-            'Введите ссылку на Clash YAML / Base64 подписку:',
-            p.subscription_url || '',
-            false,
-            async (v) => {
-              if (!v) return;
-              const r = await window.pywebview.api.update_proxy_profile(p.id, null, 'url', v, null, null);
-              if (r && r.state) {
-                renderProxyUI(r.state);
-                renderProxyProfilesUI(r.state);
-              }
-              showToast(r && r.success ? `URL обновлён для «${p.name}»` : ((r && r.error) || 'Ошибка'), r && r.success ? 'ok' : 'err');
-            }
-          );
-        }
-      });
-      actions.appendChild(btnEditSrc);
-
       const btnFilt = document.createElement('button');
       btnFilt.type = 'button';
-      btnFilt.className = 'bracket-btn dim-text';
-      btnFilt.textContent = '[Фильтры]';
-      btnFilt.title = 'Настроить фильтры отбора нод для этого профиля';
-      btnFilt.addEventListener('click', () => {
+      btnFilt.className = 'profile-icon-btn';
+      btnFilt.innerHTML = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11l-4.2 4.8v4.2l-2.6-1.3V8.3L2.5 3.5z"/></svg>';
+      btnFilt.title = 'Фильтры отбора нод';
+      btnFilt.setAttribute('aria-label', 'Фильтры нод');
+      btnFilt.addEventListener('click', (e) => {
+        e.stopPropagation();
         appState.editingFiltersProfileId = p.id;
         appState.editingFiltersProfileName = p.name || '';
         openQuickScreen(el.screenSettingsProxyFilters);
@@ -3846,7 +3801,8 @@
       btnBg.className = 'bracket-btn dim-text';
       btnBg.textContent = '[Фон]';
       btnBg.title = 'Переключить интервал тихого фонового обновления (30/45/60/120м/ВЫКЛ)';
-      btnBg.addEventListener('click', async () => {
+      btnBg.addEventListener('click', async (e) => {
+        e.stopPropagation();
         const curVal = p.auto_refresh ? Number(p.refresh_interval_min || 45) : 0;
         const i = PROFILE_BG_CYCLE.indexOf(curVal);
         const nxt = PROFILE_BG_CYCLE[(i + 1) % PROFILE_BG_CYCLE.length];
@@ -3871,7 +3827,8 @@
       btnRen.className = 'bracket-btn dim-text';
       btnRen.textContent = '[Имя]';
       btnRen.title = 'Переименовать профиль';
-      btnRen.addEventListener('click', () => {
+      btnRen.addEventListener('click', (e) => {
+        e.stopPropagation();
         showTuiPrompt('ПЕРЕИМЕНОВАТЬ ПРОФИЛЬ', 'Введите новое название профиля:', p.name || '', false, async (v) => {
           if (!v) return;
           const r = await window.pywebview.api.update_proxy_profile(p.id, v, null, null, null, null);
@@ -3889,7 +3846,8 @@
       btnDup.className = 'bracket-btn dim-text';
       btnDup.textContent = '[Копия]';
       btnDup.title = 'Дублировать профиль (с нодами и фильтрами)';
-      btnDup.addEventListener('click', async () => {
+      btnDup.addEventListener('click', async (e) => {
+        e.stopPropagation();
         const r = await window.pywebview.api.duplicate_proxy_profile(p.id, null);
         if (r && r.state) {
           renderProxyUI(r.state);
@@ -3905,7 +3863,8 @@
         btnDel.className = 'bracket-btn red';
         btnDel.textContent = '[×]';
         btnDel.title = 'Удалить профиль';
-        btnDel.addEventListener('click', () => {
+        btnDel.addEventListener('click', (e) => {
+          e.stopPropagation();
           showConfirmModal(
             `Удалить профиль «${p.name}» и его сохранённые ноды?`,
             async () => {
@@ -3920,7 +3879,7 @@
             {
               title: 'УДАЛЕНИЕ ПРОФИЛЯ ПРОКСИ',
               yesLabel: '[ Удалить ]',
-              noLabel: '[ Отмена (Esc) ]',
+              noLabel: '[ Отмена ]',
             }
           );
         });
@@ -3937,40 +3896,18 @@
     scheduleWindowHeightSync(false);
   }
 
-  if (el.btnPxpNewUrl) {
-    el.btnPxpNewUrl.addEventListener('click', () => {
-      showTuiPrompt('НОВЫЙ ПРОФИЛЬ ПРОКСИ (URL)', 'Введите название профиля (например: YTM Clean или Скорость):', '', false, (name) => {
+  if (el.btnPxpAdd) {
+    el.btnPxpAdd.addEventListener('click', () => {
+      showTuiPrompt('НОВЫЙ ПРОФИЛЬ ПРОКСИ', 'Введите название профиля:', '', false, async (name) => {
         if (!name) return;
-        const defaultUrl = (appState.proxyStateCache && appState.proxyStateCache.subscription_url) || '';
-        setTimeout(() => {
-          showTuiPrompt(`URL ПОДПИСКИ ДЛЯ «${name}»`, 'Введите ссылку на подписку (Clash YAML / Base64):', defaultUrl, false, async (url) => {
-            if (!url) return;
-            const r = await window.pywebview.api.create_proxy_profile(name, 'url', url, null, 'ytm403');
-            if (r && r.state) {
-              renderProxyUI(r.state);
-              renderProxyProfilesUI(r.state);
-            }
-            showToast(r && r.success ? `Профиль «${name}» создан` : ((r && r.error) || 'Ошибка создания'), r && r.success ? 'ok' : 'err');
-          });
-        }, 50);
-      });
-    });
-  }
-
-  if (el.btnPxpNewCustom) {
-    el.btnPxpNewCustom.addEventListener('click', () => {
-      showTuiPrompt('НОВЫЙ ПРОФИЛЬ (СВОЙ СПИСОК)', 'Введите название профиля:', '', false, async (name) => {
-        if (!name) return;
-        const r = await window.pywebview.api.create_proxy_profile(name, 'custom', null, '', 'base');
+        const r = await window.pywebview.api.create_proxy_profile(name, 'custom', null, '', 'ytm403');
         if (r && r.success && r.profile_id) {
           if (r.state) {
             renderProxyUI(r.state);
             renderProxyProfilesUI(r.state);
           }
-          // Do NOT switch active 12211 to an empty profile (keeps live sing-box running!)
           appState.editingCustomProfileId = r.profile_id;
           appState.editingCustomProfileName = name;
-          showToast(`Профиль «${name}» создан — вставьте ноды и нажмите Сохранить`, 'ok');
           openQuickScreen(el.screenSettingsCustomProxies);
         } else {
           showToast((r && r.error) || 'Ошибка создания профиля', 'err');
@@ -3979,25 +3916,14 @@
     });
   }
 
-  if (el.btnPxpSharedSame) {
-    el.btnPxpSharedSame.addEventListener('click', async () => {
-      const r = await window.pywebview.api.set_shared_proxy_profile('');
-      if (r && r.state) {
-        renderProxyUI(r.state);
-        renderProxyProfilesUI(r.state);
-      }
-      showToast('Порт 10808 теперь следует за активным профилем', 'info');
-    });
-  }
-
-  // Custom Proxies Editor (supports editing any specific profile without interrupting live sing-box)
+  // Multi-List Proxy Links Editor (supports editing any specific profile without interrupting live sing-box)
   async function loadCustomProxiesEditor() {
     const pid = appState.editingCustomProfileId || null;
     const pname = appState.editingCustomProfileName
       || (appState.proxyStateCache && appState.proxyStateCache.active_profile_name)
       || 'Основной';
     if (el.customProxiesTitle) {
-      el.customProxiesTitle.textContent = `Свой список прокси — [${pname}]`;
+      el.customProxiesTitle.textContent = `Ссылки профиля — ${pname}`;
     }
     const r = await window.pywebview.api.get_custom_proxies(pid);
     el.customProxiesTextarea.value = (r && r.text) || '';
@@ -4009,8 +3935,7 @@
     const rawText = el.customProxiesTextarea.value || '';
     const r = await window.pywebview.api.save_custom_proxies(rawText, pid);
     if (r && r.success) {
-      await window.pywebview.api.set_proxy_source('custom', null, pid);
-      showToast(`Сохранено (${r.compressed_bytes} Б), запуск проверки...`, 'ok');
+      showToast(rawText.trim() ? 'Список сохранён, обновление пула...' : 'Список сохранён', 'ok');
       showScreen(el.screenSettingsProxy);
       if (rawText.trim()) {
         setTimeout(() => triggerManualProxySync(pid, pname), 60);
@@ -4022,29 +3947,95 @@
   el.btnCustomPxImport.addEventListener('click', async () => {
     const r = await window.pywebview.api.import_custom_proxies_file();
     if (r && r.success) {
-      el.customProxiesTextarea.value = r.text || '';
+      const cur = (el.customProxiesTextarea.value || '').trim();
+      const imported = (r.text || '').trim();
+      el.customProxiesTextarea.value = cur && imported ? `${cur}\n${imported}` : (imported || cur);
       showToast(`Загружен файл: ${r.filename}`, 'ok');
     } else if (r && !r.cancelled) {
       showToast(r.error || 'Ошибка импорта', 'err');
     }
   });
-  el.btnCustomPxUrlMode.addEventListener('click', async () => {
-    const pid = appState.editingCustomProfileId || null;
-    await window.pywebview.api.set_proxy_source('url', null, pid);
-    showToast('Источник переключен на URL-подписку', 'ok');
-    goBack();
-  });
 
-  // CookHook (YouTube only)
+  // YouTube Auth & Cookies (WebView2 + Safe Browser Import)
+  function formatSystemDateTime(tsSec, fallbackStr) {
+    if (tsSec && Number(tsSec) > 0) {
+      try {
+        const d = new Date(Number(tsSec) * 1000);
+        if (!Number.isNaN(d.getTime())) {
+          return new Intl.DateTimeFormat(navigator.language || undefined, {
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          }).format(d).replace(',', '');
+        }
+      } catch (_) {}
+    }
+    return fallbackStr && fallbackStr !== 'неизвестно' ? String(fallbackStr) : '';
+  }
+
+  function setBrowserExtractPrompt(needsRestart) {
+    appState.ckBrowserNeedsRestart = Boolean(needsRestart);
+    if (!el.ckValBrowserAction) return;
+    if (appState.ckBrowserNeedsRestart) {
+      el.ckValBrowserAction.textContent = 'Перезапустить браузер';
+      el.ckValBrowserAction.className = 'yellow-text';
+    } else {
+      el.ckValBrowserAction.textContent = 'Собрать куки';
+      el.ckValBrowserAction.className = 'cyan-text';
+    }
+  }
+
   async function loadCookhookState() {
     renderCookhookUI(await window.pywebview.api.get_cookhook_state());
   }
   function renderCookhookUI(s) {
-    setCookieBadge(el.ckStatusYt, s.youtube_status, s.youtube_status);
-    el.ckStatusPinned.textContent = s.pinned_browser || 'Не выбран';
-    el.ckStatusCdp.textContent = s.cdp_status || 'Не активен';
-    el.ckStatusCdp.className = s.cdp_active ? 'green-text' : 'dim-text';
-    el.ckStatusSession.textContent = `${s.total_cookies || 0} кук YT от ${s.session_date || '-'}`;
+    const isWebviewLoggedIn = Boolean(s.auth_source === 'webview' && s.has_webview_session && s.is_ready);
+    const hasBrowserCookies = Boolean(!isWebviewLoggedIn && (s.is_ready || (s.total_cookies > 0 && s.youtube_status !== 'NONE')));
+    appState.ckWebviewLoggedIn = isWebviewLoggedIn;
+
+    if (el.ckStatusAccount) {
+      if (isWebviewLoggedIn) {
+        el.ckStatusAccount.textContent = 'Вход выполнен';
+        el.ckStatusAccount.className = 'green-text';
+      } else if (hasBrowserCookies) {
+        el.ckStatusAccount.textContent = 'Куки собраны';
+        el.ckStatusAccount.className = s.youtube_status === 'EXPIRED' ? 'red-text' : (s.youtube_status === 'EXPIRING' ? 'yellow-text' : 'green-text');
+      } else {
+        el.ckStatusAccount.textContent = 'Не выполнен';
+        el.ckStatusAccount.className = 'dim-text';
+      }
+    }
+
+    const formattedDate = formatSystemDateTime(s.session_timestamp, s.session_date);
+    if (el.ckStatusDateRow && el.ckStatusDate) {
+      const showDate = Boolean(formattedDate && (isWebviewLoggedIn || hasBrowserCookies || s.total_cookies > 0));
+      el.ckStatusDate.textContent = showDate ? formattedDate : '';
+      el.ckStatusDateRow.classList.toggle('hidden', !showDate);
+    }
+
+    if (el.ckValWebview) {
+      el.ckValWebview.textContent = isWebviewLoggedIn ? 'Вход выполнен' : 'Войти';
+      el.ckValWebview.className = 'green-text';
+    }
+    if (el.btnCkInlineLogout) {
+      el.btnCkInlineLogout.classList.toggle('hidden', !isWebviewLoggedIn);
+    }
+
+    if (el.ckValBrowserPick) {
+      el.ckValBrowserPick.textContent = 'Выбрать...';
+      el.ckValBrowserPick.title = s.pinned_browser || 'Авто-поиск';
+    }
+
+    if (el.rowCkLogout) {
+      const hasAny = Boolean((s.total_cookies && s.total_cookies > 0) || s.has_webview_session);
+      el.rowCkLogout.disabled = !hasAny;
+      el.rowCkLogout.style.pointerEvents = hasAny ? '' : 'none';
+      el.rowCkLogout.style.opacity = hasAny ? '' : '0.22';
+    }
   }
   function appendCookhookLog(cls, text) {
     const item = document.createElement('div');
@@ -4055,18 +4046,75 @@
     el.cookhookLogItems.scrollTop = el.cookhookLogItems.scrollHeight;
   }
 
-  async function runCookhookExtract(allowRestart) {
-    el.btnCkRetryRestart.classList.add('hidden');
+  async function runWebviewYoutubeLogin() {
+    setBrowserExtractPrompt(false);
     el.cookhookLogItems.innerHTML = '';
-    appendCookhookLog('info', allowRestart ? '-> Сбор кук (с мягким перезапуском браузера)...' : '-> Запуск сбора кук YouTube...');
-    const r = await window.pywebview.api.start_cookie_extraction(allowRestart);
+    appendCookhookLog(
+      'info',
+      appState.ckWebviewLoggedIn
+        ? '-> Тихое обновление сессии YouTube...'
+        : '-> Открываю окно входа YouTube...'
+    );
+    const r = await window.pywebview.api.start_webview_youtube_login();
     if (!r.success) appendCookhookLog('error', `[ERR] ${r.error || 'Ошибка запуска'}`);
   }
 
-  document.getElementById('row-ck-extract').addEventListener('click', () => runCookhookExtract(false));
-  el.btnCkRetryRestart.addEventListener('click', () => runCookhookExtract(true));
+  async function runCookhookExtract(allowRestart) {
+    setBrowserExtractPrompt(false);
+    el.cookhookLogItems.innerHTML = '';
+    appendCookhookLog(
+      'info',
+      allowRestart
+        ? '-> Перезапуск браузера (вкладки сохраняются) и сбор кук...'
+        : '-> Сбор кук YouTube из браузера...'
+    );
+    const r = await window.pywebview.api.start_cookie_extraction(allowRestart, 'browser');
+    if (!r.success) appendCookhookLog('error', `[ERR] ${r.error || 'Ошибка запуска'}`);
+  }
+
+  async function performYoutubeLogout() {
+    setBrowserExtractPrompt(false);
+    const r = await window.pywebview.api.logout_youtube_session();
+    if (r && r.state) renderCookhookUI(r.state);
+    el.cookhookAccountCard.classList.add('hidden');
+    showToast(r && r.success ? 'Выход выполнен' : ((r && r.error) || 'Ошибка выхода'), r && r.success ? 'ok' : 'err');
+  }
+
+  document.getElementById('row-ck-webview-login').addEventListener('click', () => runWebviewYoutubeLogin());
+  if (el.btnCkInlineLogout) {
+    el.btnCkInlineLogout.addEventListener('click', (e) => {
+      e.stopPropagation();
+      performYoutubeLogout();
+    });
+  }
+  document.getElementById('row-ck-extract').addEventListener('click', () => {
+    runCookhookExtract(Boolean(appState.ckBrowserNeedsRestart));
+  });
   document.getElementById('row-ck-choose-browser').addEventListener('click', () => showScreen(el.screenSettingsBrowsers));
-  document.getElementById('row-ck-shortcuts').addEventListener('click', () => showScreen(el.screenSettingsShortcuts));
+  if (el.rowCkLogout) {
+    el.rowCkLogout.addEventListener('click', () => performYoutubeLogout());
+  }
+  if (el.btnCkFixBrowsers) {
+    el.btnCkFixBrowsers.addEventListener('click', async () => {
+      appendCookhookLog('info', '-> Восстановление ярлыков и папок браузеров...');
+      const r = await window.pywebview.api.cleanup_legacy_cookie_artifacts();
+      if (r && r.state) renderCookhookUI(r.state);
+      const res = (r && r.result) || {};
+      const cleaned = (res.reverted_shortcuts || 0) + (res.reverted_junctions || 0);
+      const remJ = res.remaining_junctions || 0;
+      const remS = Array.isArray(res.remaining_shortcuts) ? res.remaining_shortcuts.length : 0;
+      if (cleaned > 0) {
+        appendCookhookLog('success', `[OK] Восстановлено: ярлыков ${res.reverted_shortcuts || 0}, папок ${res.reverted_junctions || 0}`);
+        showToast(`Восстановлено: ${cleaned}`, 'ok', 3600);
+      } else if (remJ > 0 || remS > 0) {
+        appendCookhookLog('warning', '[!] Закройте открытый браузер и нажмите fix browsers снова');
+        showToast('Закройте браузер и повторите fix browsers', 'info', 4000);
+      } else {
+        appendCookhookLog('success', '[OK] Ярлыки и папки браузеров в порядке');
+        showToast('Все браузеры уже в норме', 'ok', 2800);
+      }
+    });
+  }
 
   window.onCookhookStep = function (step) {
     const t = (step.type || '').toLowerCase();
@@ -4079,12 +4127,13 @@
   };
   window.onCookhookComplete = function (res, state) {
     if (res && res.success) {
+      setBrowserExtractPrompt(false);
       appendCookhookLog('success', `[OK] Сохранено кук YouTube: ${res.total_cookies}`);
-      showToast(`Собрано кук YT: ${res.total_cookies}`, 'ok');
+      showToast(`Куки сохранены (${res.total_cookies})`, 'ok');
     } else {
       appendCookhookLog('error', `[ERR] ${(res && res.error) || 'Ошибка сбора'}`);
-      if (res && res.error_code === 'NO_CDP_ACTIVE') {
-        el.btnCkRetryRestart.classList.remove('hidden');
+      if (res && (res.error_code === 'BROWSER_LOCKED' || res.error_code === 'NO_CDP_ACTIVE')) {
+        setBrowserExtractPrompt(true);
       }
     }
     if (state) renderCookhookUI(state);
@@ -4142,131 +4191,6 @@
     else showToast(r.error || 'Ошибка экспорта', 'err');
   });
 
-  // Shortcuts
-  async function loadShortcutsList() {
-    const mySeq = ++appState.shortcutsReqSeq;
-    if (!el.shortcutsListContainer.querySelector('.selection-item')) {
-      el.shortcutsListContainer.innerHTML = '<div class="dim-text" style="padding:10px;">Сканирование ярлыков...</div>';
-      scheduleWindowHeightSync(false);
-    }
-    try {
-      const list = await window.pywebview.api.get_shortcuts();
-      if (mySeq !== appState.shortcutsReqSeq) return;
-      renderShortcutsUI(list);
-    } catch (e) {
-      if (mySeq !== appState.shortcutsReqSeq) return;
-      el.shortcutsListContainer.innerHTML = '<div class="red-text" style="padding:10px;">Ошибка сканирования ярлыков.</div>';
-      showToast('Не удалось получить список ярлыков', 'err');
-    }
-  }
-  function formatShortcutStatusHtml(sc) {
-    if (!sc.is_patched) {
-      return '<span class="dim-text">[НЕ ПРОПАТЧЕН]</span>';
-    }
-    const portStr = sc.cdp_port ? `: ${sc.cdp_port}` : '';
-    const udStr = sc.has_cdp_user_data ? ' + UD' : '';
-    return `<span class="green-text">[ПРОПАТЧЕН${portStr}${udStr}]</span>`;
-  }
-
-  async function executePatchSingleShortcut(sc, wantPatch, allowClose, statusCell) {
-    if (appState.isPatchingShortcut) return;
-    appState.isPatchingShortcut = true;
-    if (statusCell) statusCell.innerHTML = '<span class="yellow-text">[...]</span>';
-    try {
-      const targetId = sc.id || sc.path;
-      const r = await window.pywebview.api.patch_shortcut(targetId, wantPatch, Boolean(allowClose));
-      if (r && Array.isArray(r.shortcuts)) {
-        renderShortcutsUI(r.shortcuts);
-      } else if (statusCell) {
-        statusCell.innerHTML = formatShortcutStatusHtml(sc);
-      }
-      if (r && r.success) {
-        showToast(wantPatch ? `Пропатчено: ${sc.browser_name}` : `Восстановлено: ${sc.browser_name}`, 'ok');
-      } else if (r && r.error_code === 'BROWSER_RUNNING' && !allowClose) {
-        const bname = r.browser_name || sc.browser_name || 'браузер';
-        showConfirmModal(
-          `Для работы CDP в Chromium 136+ нужно один раз перенастроить папку профиля (User Data → User Data Real с обратным junction, все вкладки и данные сохранятся). Закрыть ${bname} и пропатчить сейчас?`,
-          () => executePatchSingleShortcut(sc, wantPatch, true, null),
-          null,
-          {
-            title: 'НАСТРОЙКА USER DATA ДЛЯ CDP',
-            yesLabel: '[ Закрыть браузер и пропатчить ]',
-            noLabel: '[ Отмена (Esc) ]',
-          }
-        );
-      } else {
-        showToast((r && r.error) || 'Не удалось изменить ярлык', 'err', 4500);
-      }
-    } catch (e) {
-      if (statusCell) statusCell.innerHTML = formatShortcutStatusHtml(sc);
-      showToast('Ошибка изменения ярлыка', 'err');
-    } finally {
-      appState.isPatchingShortcut = false;
-    }
-  }
-
-  async function executePatchAllShortcuts(doPatch, allowClose) {
-    if (appState.isPatchingShortcut) return;
-    appState.isPatchingShortcut = true;
-    try {
-      const r = await window.pywebview.api.patch_all_shortcuts(Boolean(doPatch), Boolean(allowClose));
-      if (r && Array.isArray(r.shortcuts)) renderShortcutsUI(r.shortcuts);
-      if (r && r.error_code === 'BROWSER_RUNNING' && !allowClose) {
-        const names = (r.running_browsers && r.running_browsers.length)
-          ? r.running_browsers.join(', ')
-          : 'открытые браузеры';
-        showConfirmModal(
-          `Для работы CDP в Chromium 136+ нужно один раз перенастроить папку User Data → User Data Real (с обратным junction). Закрыть ${names} и пропатчить все ярлыки и URL-записи сейчас?`,
-          () => executePatchAllShortcuts(doPatch, true),
-          null,
-          {
-            title: 'НАСТРОЙКА USER DATA ДЛЯ CDP',
-            yesLabel: '[ Закрыть браузеры и пропатчить ]',
-            noLabel: '[ Отмена (Esc) ]',
-          }
-        );
-        return;
-      }
-      if (r && r.success) {
-        if (doPatch) {
-          const failNote = r.failed ? ` (пропущено: ${r.failed})` : '';
-          showToast(`Пропатчено: ${r.affected || 0}${failNote}`, r.failed && !r.affected ? 'err' : 'ok', 4200);
-        } else {
-          showToast(`Восстановлено: ${r.affected || 0}`, 'ok');
-        }
-      } else {
-        showToast((r && r.error) || (doPatch ? 'Ошибка патчинга ярлыков' : 'Ошибка восстановления ярлыков'), 'err', 4500);
-      }
-    } finally {
-      appState.isPatchingShortcut = false;
-    }
-  }
-
-  function renderShortcutsUI(list) {
-    el.shortcutsListContainer.innerHTML = '';
-    if (!Array.isArray(list) || list.length === 0) {
-      el.shortcutsListContainer.innerHTML = '<div class="dim-text" style="padding:10px;">Ярлыков и URL-записей браузеров не найдено.</div>';
-      scheduleWindowHeightSync(false);
-      return;
-    }
-    list.forEach((sc, i) => {
-      const item = document.createElement('div');
-      item.className = 'selection-item';
-      const isReg = sc.kind === 'registry';
-      const kindBadge = `<span class="shortcut-kind-badge ${isReg ? 'reg' : ''}">${isReg ? 'URL' : 'LNK'}</span>`;
-      item.innerHTML = `<div style="min-width:0;flex:1;"><span class="cyan-text">[${i + 1}] </span>${kindBadge}<span class="sc-title"></span><div class="dim-text sc-path" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div></div><div class="selection-status" style="flex-shrink:0;margin-left:8px;"></div>`;
-      item.querySelector('.sc-title').textContent = `${sc.browser_name} (${sc.location_label})`;
-      item.querySelector('.sc-path').textContent = sc.path;
-      const statusCell = item.querySelector('.selection-status');
-      statusCell.innerHTML = formatShortcutStatusHtml(sc);
-      item.addEventListener('click', () => executePatchSingleShortcut(sc, !sc.is_patched, false, statusCell));
-      el.shortcutsListContainer.appendChild(item);
-    });
-    scheduleWindowHeightSync(false);
-  }
-  el.btnShortcutsPatchAll.addEventListener('click', () => executePatchAllShortcuts(true, false));
-  el.btnShortcutsRestoreAll.addEventListener('click', () => executePatchAllShortcuts(false, false));
-
   // Browsers
   async function loadBrowsersList(forceRescan = false) {
     const mySeq = ++appState.browsersReqSeq;
@@ -4293,11 +4217,11 @@
       scheduleWindowHeightSync(false);
       return;
     }
-    list.forEach((b, i) => {
+    list.forEach((b) => {
       const item = document.createElement('div');
       item.className = 'selection-item' + (b.is_pinned ? ' selected' : '');
-      item.innerHTML = `<div><span class="cyan-text">[${i + 1}] </span><span></span><div class="dim-text" style="font-size:11px;"></div></div><div class="selection-status"></div>`;
-      item.querySelector('span:nth-child(2)').textContent = b.display_title;
+      item.innerHTML = `<div><span class="browser-title"></span><div class="dim-text" style="font-size:11px;"></div></div><div class="selection-status"></div>`;
+      item.querySelector('.browser-title').textContent = b.display_title;
       item.querySelector('.dim-text').textContent = b.exe_path;
       const statusCell = item.querySelector('.selection-status');
       if (b.is_pinned) statusCell.innerHTML = '<span class="green-text">[Закреплен]</span>';
@@ -4428,7 +4352,7 @@
         {
           title: 'УСТАНОВКА ПРОГРАММЫ В LOCALAPPDATA',
           yesLabel: '[ Установить ]',
-          noLabel: '[ Отмена (Esc) ]',
+          noLabel: '[ Отмена ]',
         }
       );
     });
@@ -4449,7 +4373,7 @@
       {
         title: 'ПОЛНЫЙ СБРОС ПРОГРАММЫ',
         yesLabel: '[ Сбросить всё ]',
-        noLabel: '[ Отмена (Esc) ]',
+        noLabel: '[ Отмена ]',
       }
     );
   });
@@ -4874,18 +4798,31 @@
         {
           title: 'ОЧИСТКА ИСТОРИИ',
           yesLabel: '[ Очистить ]',
-          noLabel: '[ Отмена (Esc) ]',
+          noLabel: '[ Отмена ]',
         }
       );
     });
   }
 
   // Modals (Prompt & Confirm)
-  function showTuiPrompt(title, hint, initialValue, showReset, onConfirm) {
+  function showTuiPrompt(title, hint, initialValue, showReset, onConfirm, opts = {}) {
     el.tuiPromptTitle.textContent = title;
     el.tuiPromptHint.textContent = hint;
     el.tuiPromptInput.value = initialValue || '';
+    el.btnTuiPromptOk.textContent = opts.okLabel || '[ Сохранить ]';
+    el.btnTuiPromptOk.className = opts.okClass || 'bracket-btn cyan';
     el.btnTuiPromptReset.classList.toggle('hidden', !showReset);
+    if (el.btnTuiPromptExtra) {
+      if (opts.extraAction && opts.extraAction.label) {
+        el.btnTuiPromptExtra.textContent = opts.extraAction.label;
+        el.btnTuiPromptExtra.className = opts.extraAction.className || 'bracket-btn red';
+        el.btnTuiPromptExtra.classList.remove('hidden');
+        appState.activePromptExtra = opts.extraAction.onClick || null;
+      } else {
+        el.btnTuiPromptExtra.classList.add('hidden');
+        appState.activePromptExtra = null;
+      }
+    }
     appState.activePromptCallback = onConfirm;
     el.tuiPromptOverlay.classList.remove('hidden');
     setTimeout(() => { el.tuiPromptInput.focus(); el.tuiPromptInput.select(); }, 40);
@@ -4893,6 +4830,7 @@
   function closeTuiPrompt() {
     el.tuiPromptOverlay.classList.add('hidden');
     appState.activePromptCallback = null;
+    appState.activePromptExtra = null;
   }
   el.btnTuiPromptOk.addEventListener('click', () => {
     const cb = appState.activePromptCallback;
@@ -4900,6 +4838,13 @@
     closeTuiPrompt();
     if (cb) cb(val);
   });
+  if (el.btnTuiPromptExtra) {
+    el.btnTuiPromptExtra.addEventListener('click', () => {
+      const cb = appState.activePromptExtra;
+      closeTuiPrompt();
+      if (cb) cb();
+    });
+  }
   el.btnTuiPromptReset.addEventListener('click', () => {
     const cb = appState.activePromptCallback;
     closeTuiPrompt();
@@ -4917,7 +4862,7 @@
     }
     el.tuiConfirmMsg.textContent = msg;
     el.btnTuiConfirmYes.textContent = opts.yesLabel || '[ Отменить и начать новую ]';
-    el.btnTuiConfirmNo.textContent = opts.noLabel || '[ Вернуться к текущей (Esc) ]';
+    el.btnTuiConfirmNo.textContent = opts.noLabel || '[ Вернуться к текущей ]';
     appState.activeConfirmYes = onYes;
     appState.activeConfirmNo = onNo;
     el.tuiConfirmOverlay.classList.remove('hidden');
@@ -4939,186 +4884,22 @@
   // --------------------------------------------------------------------------
   // Global Instant TUI Hotkeys (ignored while typing in inputs/textareas/modals)
   // --------------------------------------------------------------------------
-  function isTypingInField() {
-    const ae = document.activeElement;
-    if (!ae) return false;
-    if (ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') return true;
-    if (ae.tagName === 'INPUT') {
-      const t = (ae.type || 'text').toLowerCase();
-      return !['range', 'button', 'checkbox', 'radio', 'submit'].includes(t);
-    }
-    return false;
-  }
-
   window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
     if (!el.tuiPromptOverlay.classList.contains('hidden')) return;
     if (!el.tuiConfirmOverlay.classList.contains('hidden')) {
-      if (e.key === 'Escape') { e.preventDefault(); el.btnTuiConfirmNo.click(); }
-      return;
-    }
-
-    const active = getActiveScreen();
-    if (!active) return;
-
-    if (e.key === 'Escape') {
-      if (appState.quickFolderInputOpen) {
-        e.preventDefault();
-        closeQuickFolderInput();
-        return;
-      }
-      if (trimState.editing) {
-        e.preventDefault();
-        cancelTrimInlineEdit();
-        return;
-      }
-      if (active !== el.screenInput) {
-        e.preventDefault();
-        goBack();
-      }
-      return;
-    }
-
-    if (isTypingInField()) return;
-
-    const k = e.key;
-    if (active === el.screenFormat && !(document.activeElement && document.activeElement.classList.contains('trim-handle'))) {
-      if (k === 'ArrowDown') {
-        e.preventDefault();
-        const total = Object.keys(appState.optionsMap).length;
-        if (appState.selectedOptionIdx < total) {
-          appState.selectedOptionIdx++;
-          highlightSelectedRow(appState.selectedOptionIdx);
-        }
-        return;
-      } else if (k === 'ArrowUp') {
-        e.preventDefault();
-        if (appState.selectedOptionIdx > 1) {
-          appState.selectedOptionIdx--;
-          highlightSelectedRow(appState.selectedOptionIdx);
-        }
-        return;
-      } else if (k === 'ArrowLeft') {
-        if (stepSelectedRowChip(-1)) {
-          e.preventDefault();
-          return;
-        }
-      } else if (k === 'ArrowRight') {
-        if (stepSelectedRowChip(1)) {
-          e.preventDefault();
-          return;
-        }
-      } else if (k === 'Enter' && !(document.activeElement && document.activeElement.tagName === 'BUTTON')) {
-        e.preventDefault();
-        chooseFormatIndex(appState.selectedOptionIdx);
-        return;
-      }
-    }
-    if (k === '0' && active !== el.screenInput) {
       e.preventDefault();
-      goBack();
+      el.btnTuiConfirmNo.click();
       return;
     }
-
-    if (active === el.screenInput) {
-      if (k === '1') { e.preventDefault(); showScreen(el.screenSettingsHub); }
-      else if (k === '2') { e.preventDefault(); openQuickScreen(el.screenSettingsCookhook); }
-      else if (k === '3') { e.preventDefault(); openQuickScreen(el.screenSettingsProxy); }
-      else if (k === '4') { e.preventDefault(); chooseDirectory(); }
-      else if (k === '5') { e.preventDefault(); showScreen(el.screenHistory); }
-    } else if (active === el.screenComplete) {
-      if (k === 'Enter') { e.preventDefault(); el.urlInput.value = ''; showScreen(el.screenInput); }
-      else if (k.toLowerCase() === 'c') { e.preventDefault(); el.btnCopyFile.click(); }
-    } else if (active === el.screenError) {
-      if (k === 'Enter') { e.preventDefault(); el.urlInput.value = ''; showScreen(el.screenInput); }
-    } else if (active === el.screenSettingsHub) {
-      if (k === '1') showScreen(el.screenSettingsPostprocess);
-      else if (k === '2') showScreen(el.screenSettingsDownload);
-      else if (k === '3') showScreen(el.screenSettingsProxy);
-      else if (k === '4') showScreen(el.screenSettingsCookhook);
-      else if (k === '5') showScreen(el.screenSettingsWinint);
-      else if (k === '6') showScreen(el.screenSettingsUpdates);
-    } else if (active === el.screenSettingsPostprocess) {
-      if (k === '1') togglePp('embed_thumbnail');
-      else if (k === '2') togglePp('crop_music_cover');
-      else if (k === '3') togglePp('embed_metadata');
-      else if (k === '4') togglePp('download_subs');
-      else if (k === '5') document.getElementById('row-pp-sub-langs').click();
-    } else if (active === el.screenSettingsDownload) {
-      if (k === '1') document.getElementById('row-dl-video-fmt').click();
-      else if (k === '2') document.getElementById('row-dl-audio-codec').click();
-      else if (k === '3') document.getElementById('row-dl-audio-fmt').click();
-      else if (k === '4') document.getElementById('row-dl-mp3-quality').click();
-      else if (k === '5') document.getElementById('row-dl-no-overwrites').click();
-      else if (k === '6') document.getElementById('row-dl-fragments').click();
-      else if (k === '7') document.getElementById('row-dl-tmpl-audio').click();
-      else if (k === '8') document.getElementById('row-dl-tmpl-video').click();
-      else if (k === '9') document.getElementById('row-dl-copy-clip').click();
-      else if (k.toLowerCase() === 'a') {
-        window.pywebview.api.cycle_auto_close_after_download().then(renderDownloadUI);
-        if (el.sliderDlAutoClose) el.sliderDlAutoClose.focus();
-      }
-    } else if (active === el.screenSettingsTemplate) {
-      if (['1', '2', '3', '4', '5'].includes(k)) {
-        const rows = el.tmplPresetsList ? el.tmplPresetsList.querySelectorAll('.tmpl-preset-row') : [];
-        const target = rows[parseInt(k, 10) - 1];
-        if (target) target.click();
-      }
-    } else if (active === el.screenSettingsProxy) {
-      if (k === '1') document.getElementById('row-px-toggle').click();
-      else if (k === '2') document.getElementById('row-px-rotate').click();
-      else if (k === '3') document.getElementById('row-px-region').click();
-      else if (k === '4') document.getElementById('row-px-source').click();
-      else if (k === '5') el.btnDirectYt.click();
-      else if (k === '6') document.getElementById('row-px-sync').click();
-      else if (k === '7') showScreen(el.screenSettingsCustomProxies);
-      else if (k === '8') document.getElementById('row-px-shared').click();
-      else if (k === '9') showScreen(el.screenSettingsProxyFilters);
-      else if (k.toLowerCase() === 'p') showScreen(el.screenSettingsProxyProfiles);
-      else if (k.toLowerCase() === 'c' && !el.rowPxCancelSync.classList.contains('hidden')) document.getElementById('row-px-cancel-sync').click();
-    } else if (active === el.screenSettingsProxyFilters) {
-      if (k === '1') document.getElementById('row-pxf-yt-ping').click();
-      else if (k === '2') document.getElementById('row-pxf-ytm-ping').click();
-      else if (k === '3') document.getElementById('row-pxf-exclude-host').click();
-      else if (k === '4') document.getElementById('row-pxf-max-latency').click();
-      else if (k === '5') document.getElementById('row-pxf-ytm-next').click();
-      else if (k === '6') document.getElementById('row-pxf-ytm-song').click();
-      else if (k === '7') document.getElementById('row-pxf-ytm-videoplayback').click();
-      else if (k === '8') document.getElementById('row-pxf-ytm-region').click();
-      else if (k === '9') document.getElementById('row-pxf-ytm-browse').click();
-      else if (k.toLowerCase() === 'a') {
-        const rSpeed = document.getElementById('row-pxf-measure-speed');
-        if (rSpeed) rSpeed.click();
-      }
-      else if (k.toLowerCase() === 't' && el.btnPxfTest) el.btnPxfTest.click();
-      else if (k.toLowerCase() === 'y' && el.btnPxfTestShared && !el.btnPxfTestShared.classList.contains('hidden')) el.btnPxfTestShared.click();
-      else if (k.toLowerCase() === 's' && el.btnPxfSync) el.btnPxfSync.click();
-      else if (k.toLowerCase() === 'r' && el.btnPxfReset) el.btnPxfReset.click();
-    } else if (active === el.screenSettingsCookhook) {
-      if (k === '1') document.getElementById('row-ck-extract').click();
-      else if (k === '2') showScreen(el.screenSettingsBrowsers);
-      else if (k === '3') showScreen(el.screenSettingsShortcuts);
-      else if (k === '4') document.getElementById('row-ck-account').click();
-      else if (k === '5') document.getElementById('row-ck-export').click();
-    } else if (active === el.screenSettingsShortcuts) {
-      if (k.toLowerCase() === 'a') el.btnShortcutsPatchAll.click();
-      else if (k.toLowerCase() === 'r') el.btnShortcutsRestoreAll.click();
-    } else if (active === el.screenSettingsBrowsers) {
-      if (k.toLowerCase() === 'r') el.btnBrowsersRescan.click();
-    } else if (active === el.screenSettingsWinint) {
-      if (k === '1') document.getElementById('row-win-autostart').click();
-      else if (k === '2') document.getElementById('row-win-ctx').click();
-      else if (k === '3') document.getElementById('row-win-startmenu').click();
-      else if (k === '4') document.getElementById('row-win-shortcut').click();
-      else if (k === '5') document.getElementById('row-win-install-local').click();
-      else if (k === '6') document.getElementById('row-win-full-reset').click();
-    } else if (active === el.screenSettingsUpdates) {
-      if (k === '1') document.getElementById('row-appupd-check').click();
-      else if (k === '2') document.getElementById('row-appupd-update').click();
-      else if (k === '3') document.getElementById('row-ytdlp-check').click();
-      else if (k === '4') document.getElementById('row-ytdlp-update').click();
-      else if (k === '5' && el.rowYtdlpRollback && !el.rowYtdlpRollback.classList.contains('hidden')) {
-        el.rowYtdlpRollback.click();
-      }
+    if (appState.quickFolderInputOpen) {
+      e.preventDefault();
+      closeQuickFolderInput();
+      return;
+    }
+    if (trimState.editing) {
+      e.preventDefault();
+      cancelTrimInlineEdit();
     }
   });
 })();

@@ -299,4 +299,4 @@ class AppUpdateSupervisor:
                     self.start_update(force=False, relaunch_ui=False)
             except Exception as e:
                 logger.debug("Ошибка цикла AppUpdateSupervisor: %s", e)
-            self._stop_event.wait(60.0)
+            self._stop_event.wait(5.0 if self.has_pending_restart() else 300.0)

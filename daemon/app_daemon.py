@@ -12,6 +12,7 @@ Resident background Daemon for yt-dlp-wrapper v2:
 from __future__ import annotations
 
 import os
+import gc
 import sys
 import time
 import logging
@@ -59,7 +60,11 @@ _PASSIVE_IPC_CMDS = frozenset({
 
 
 def trim_current_process_memory() -> None:
-    """Calls EmptyWorkingSet on the current process to keep background RAM minimal."""
+    """Collects Python garbage and calls EmptyWorkingSet on the current process to keep background RAM minimal."""
+    try:
+        gc.collect()
+    except Exception:
+        pass
     if sys.platform != "win32":
         return
     try:
@@ -113,6 +118,7 @@ class AppDaemon:
             cookie_manager=self.cookie_manager,
             active_downloads_fn=self.get_active_downloads_count,
             user_idle_fn=self._is_user_idle,
+            proxy_url_fn=self._get_scraper_proxy_url,
             on_status_change=self._refresh_tray_status,
             on_after_work=trim_current_process_memory,
         )
@@ -141,6 +147,7 @@ class AppDaemon:
         self._sync_state: Dict[str, Any] = {"running": False, "stage": "idle", "current": 0, "total": 0, "working": 0, "result": None}
         self._cookhook_state: Dict[str, Any] = {"running": False, "events": [], "result": None}
         self._cached_profiles: List[Any] = []
+        self._cached_profiles_ts: float = 0.0
         self._cached_shortcuts: List[Any] = []
 
         self.pipe_server = PipeServer(
@@ -693,7 +700,27 @@ class AppDaemon:
             }
 
         if cmd == "COOKIE_EXTRACT_START":
-            return self._cmd_cookie_extract_start(bool(req.get("allow_restart", False)))
+            return self._cmd_cookie_extract_start(
+                allow_restart=bool(req.get("allow_restart", False)),
+                source_mode=str(req.get("source_mode") or "browser"),
+            )
+
+        if cmd == "COOKIE_WEBVIEW_LOGIN_START":
+            return self._cmd_cookie_webview_login_start()
+
+        if cmd == "COOKIE_LOGOUT":
+            cookhook.logout_youtube_session(store=self.store)
+            self.cookie_manager.load()
+            self._refresh_tray_status()
+            return {"status": "ok", "ok": True, "cookie_state": self._get_cookie_state()}
+
+        if cmd == "COOKIE_CLEANUP_LEGACY":
+            res = cookhook.cleanup_legacy_cdp_artifacts(
+                store=self.store,
+                allow_uac=bool(req.get("allow_uac", True)),
+                scan_system=bool(req.get("scan_system", True)),
+            )
+            return {"status": "ok", "ok": True, "result": res, "cookie_state": self._get_cookie_state()}
 
         if cmd == "COOKIE_EXTRACT_STATUS":
             offset = int(req.get("offset", 0))
@@ -713,8 +740,10 @@ class AppDaemon:
 
         if cmd == "COOKIE_GET_PROFILES":
             force = bool(req.get("force_refresh", False))
-            if not self._cached_profiles or force:
+            now = time.monotonic()
+            if not self._cached_profiles or force or (now - self._cached_profiles_ts) > 120.0:
                 self._cached_profiles = cookhook.scan_all_browser_profiles()
+                self._cached_profiles_ts = now
             return {"status": "ok", "profiles": self._serialize_profiles()}
 
         if cmd == "COOKIE_PIN_PROFILE":
@@ -722,6 +751,7 @@ class AppDaemon:
             prof_name = str(req.get("profile_name") or "").lower()
             if not self._cached_profiles:
                 self._cached_profiles = cookhook.scan_all_browser_profiles()
+                self._cached_profiles_ts = time.monotonic()
             target = next(
                 (p for p in self._cached_profiles if str(p.exe_path).lower() == exe_path and (p.profile_name.lower() == prof_name or p.profile_dir_name.lower() == prof_name)),
                 None,
@@ -751,89 +781,17 @@ class AppDaemon:
                 "profiles": self._serialize_profiles(),
             }
 
-        if cmd == "COOKIE_GET_SHORTCUTS":
-            self._cached_shortcuts = cookhook.scan_shortcuts()
-            return {"status": "ok", "shortcuts": self._serialize_shortcuts(self._cached_shortcuts)}
-
-        if cmd == "COOKIE_PATCH_SHORTCUT":
-            target_id = str(req.get("path") or "").lower()
-            do_patch = bool(req.get("do_patch", True))
-            allow_close = bool(req.get("allow_close_browser", False))
-            if not self._cached_shortcuts:
-                self._cached_shortcuts = cookhook.scan_shortcuts()
-
-            def _match_sc(s: Any) -> bool:
-                return target_id in (
-                    str(s.item_id).lower(),
-                    str(s.display_path).lower(),
-                    str(s.shortcut_path).lower(),
-                )
-
-            target = next((s for s in self._cached_shortcuts if _match_sc(s)), None)
-            if not target:
-                self._cached_shortcuts = cookhook.scan_shortcuts()
-                target = next((s for s in self._cached_shortcuts if _match_sc(s)), None)
-            if not target:
-                return {
-                    "status": "ok",
-                    "ok": False,
-                    "error": "Ярлык не найден",
-                    "error_code": "NOT_FOUND",
-                    "shortcuts": self._serialize_shortcuts(self._cached_shortcuts),
-                }
-            if do_patch:
-                res = cookhook.patch_shortcut_detailed(
-                    target,
-                    store=self.store,
-                    allow_close_browser=allow_close,
-                )
-            else:
-                res = cookhook.unpatch_shortcut_detailed(target, store=self.store)
-                if res.get("ok"):
-                    exe_low = str(target.target_exe).lower()
-                    still_patched = any(
-                        s.is_patched and str(s.target_exe).lower() == exe_low
-                        for s in self._cached_shortcuts
-                    )
-                    if not still_patched:
-                        cookhook.revert_reverse_cdp_junction(
-                            exe_path=target.target_exe,
-                            store=self.store,
-                            allow_close_browser=False,
-                        )
+        if cmd in ("COOKIE_GET_SHORTCUTS", "COOKIE_PATCH_SHORTCUT", "COOKIE_PATCH_ALL_SHORTCUTS"):
             return {
                 "status": "ok",
-                "ok": bool(res.get("ok")),
-                "error": res.get("error") or "",
-                "error_code": res.get("error_code") or "",
-                "browser_name": res.get("browser_name") or target.browser_name,
-                "shortcuts": self._serialize_shortcuts(self._cached_shortcuts),
-            }
-
-        if cmd == "COOKIE_PATCH_ALL_SHORTCUTS":
-            do_patch = bool(req.get("do_patch", True))
-            allow_close = bool(req.get("allow_close_browser", False))
-            if not self._cached_shortcuts:
-                self._cached_shortcuts = cookhook.scan_shortcuts()
-            res = cookhook.patch_many_shortcuts(
-                self._cached_shortcuts,
-                do_patch=do_patch,
-                store=self.store,
-                allow_close_browser=allow_close,
-            )
-            return {
-                "status": "ok",
-                "ok": bool(res.get("ok")),
-                "affected": int(res.get("affected", 0)),
-                "failed": int(res.get("failed", 0)),
-                "error": res.get("error") or "",
-                "error_code": res.get("error_code") or "",
-                "running_browsers": res.get("running_browsers") or [],
-                "shortcuts": self._serialize_shortcuts(self._cached_shortcuts),
+                "ok": False,
+                "shortcuts": [],
+                "error": "Патчинг ярлыков отключён — используется безопасный встроенный вход WebView2 и изолированное копирование.",
+                "error_code": "DEPRECATED",
             }
 
         if cmd == "COOKIE_GET_ACCOUNT_INFO":
-            acct = self.cookie_manager.get_account_info()
+            acct = self.cookie_manager.get_account_info(proxy_url=self._get_scraper_proxy_url())
             yt_info = self.cookie_manager.get_youtube_info()
             return {
                 "status": "ok",
@@ -913,10 +871,10 @@ class AppDaemon:
             with self._lock:
                 self._last_downloaded_file = ""
                 self._cached_profiles = []
+                self._cached_profiles_ts = 0.0
                 self._cached_shortcuts = []
             try:
-                if hasattr(self.clipboard_engine, "cache") and hasattr(self.clipboard_engine.cache, "clear"):
-                    self.clipboard_engine.cache.clear()
+                self.clipboard_engine.clear()
             except Exception:
                 pass
             self._refresh_tray_status()
@@ -982,7 +940,7 @@ class AppDaemon:
         threading.Thread(target=_worker, name="DaemonProxySync", daemon=True).start()
         return {"status": "ok", "started": True, "profile_id": target_pid}
 
-    def _cmd_cookie_extract_start(self, allow_restart: bool) -> Dict[str, Any]:
+    def _cmd_cookie_extract_start(self, allow_restart: bool, source_mode: str = "browser") -> Dict[str, Any]:
         with self._lock:
             if self._cookhook_state["running"]:
                 return {"status": "ok", "started": False, "error": "Сбор кук уже выполняется"}
@@ -991,53 +949,161 @@ class AppDaemon:
         def _worker():
             def _cb(ev: cookhook.CookhookEvent):
                 with self._lock:
-                    self._cookhook_state["events"].append({
+                    evs = self._cookhook_state["events"]
+                    evs.append({
                         "type": str(ev.event_type),
                         "message": ev.message,
                     })
+                    if len(evs) > 200:
+                        del evs[:-200]
 
-            res = cookhook.extract_cookies(allow_restart=allow_restart, headless=True, event_cb=_cb, store=self.store)
-            self.cookie_manager.load()
-            with self._lock:
-                self._cookhook_state["running"] = False
-                self._cookhook_state["result"] = {
-                    "success": res.success,
-                    "total_cookies": res.total_cookies,
-                    "error": res.error or "",
-                    "error_code": res.error_code or "",
-                }
-            self._refresh_tray_status()
-            trim_current_process_memory()
+            res = None
+            err_msg = ""
+            try:
+                res = cookhook.extract_cookies(
+                    allow_restart=allow_restart,
+                    headless=True,
+                    event_cb=_cb,
+                    store=self.store,
+                    proxy_url=self._get_scraper_proxy_url(),
+                    source_mode=source_mode,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                _cb(cookhook.CookhookEvent(cookhook.CookhookEventType.STEP_ERROR, f"Сбой сбора кук: {exc}"))
+            finally:
+                try:
+                    self.cookie_manager.load()
+                except Exception:
+                    pass
+                with self._lock:
+                    self._cookhook_state["running"] = False
+                    if res is not None:
+                        self._cookhook_state["result"] = {
+                            "success": res.success,
+                            "total_cookies": res.total_cookies,
+                            "error": res.error or "",
+                            "error_code": res.error_code or "",
+                        }
+                    else:
+                        self._cookhook_state["result"] = {
+                            "success": False,
+                            "total_cookies": 0,
+                            "error": err_msg or "Непредвиденная ошибка сбора кук",
+                            "error_code": "EXCEPTION",
+                        }
+                self._refresh_tray_status()
+                trim_current_process_memory()
 
         threading.Thread(target=_worker, name="DaemonCookHook", daemon=True).start()
         return {"status": "ok", "started": True}
 
+    def _cmd_cookie_webview_login_start(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._cookhook_state["running"]:
+                return {"status": "ok", "started": False, "error": "Авторизация уже выполняется"}
+            self._cookhook_state = {"running": True, "events": [], "result": None}
+
+        def _worker():
+            def _cb(ev: cookhook.CookhookEvent):
+                with self._lock:
+                    evs = self._cookhook_state["events"]
+                    evs.append({
+                        "type": str(ev.event_type),
+                        "message": ev.message,
+                    })
+                    if len(evs) > 200:
+                        del evs[:-200]
+
+            res = None
+            err_msg = ""
+            try:
+                res = cookhook.login_youtube_webview(
+                    proxy_url=self._get_scraper_proxy_url(),
+                    event_cb=_cb,
+                    store=self.store,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                _cb(cookhook.CookhookEvent(cookhook.CookhookEventType.STEP_ERROR, f"Ошибка окна входа: {exc}"))
+            finally:
+                try:
+                    self.cookie_manager.load()
+                except Exception:
+                    pass
+                with self._lock:
+                    self._cookhook_state["running"] = False
+                    if res is not None:
+                        self._cookhook_state["result"] = {
+                            "success": res.success,
+                            "total_cookies": res.total_cookies,
+                            "error": res.error or "",
+                            "error_code": res.error_code or "",
+                        }
+                    else:
+                        self._cookhook_state["result"] = {
+                            "success": False,
+                            "total_cookies": 0,
+                            "error": err_msg or "Ошибка окна входа WebView2",
+                            "error_code": "EXCEPTION",
+                        }
+                self._refresh_tray_status()
+                trim_current_process_memory()
+
+        threading.Thread(target=_worker, name="DaemonWebViewLogin", daemon=True).start()
+        return {"status": "ok", "started": True}
+
     def _get_cookie_state(self) -> Dict[str, Any]:
+        from auth.webview_session import has_webview_session
+
         cm = self.cookie_manager
+        meta = cm.metadata
         pinned = cookhook.get_pinned_profile(store=self.store)
         pinned_str = (
             f"{pinned.get('browser_name', 'Браузер')} [{pinned.get('profile_display_name') or pinned.get('profile_name', 'Default')}]"
             if pinned
-            else "Не выбран (авто-поиск)"
+            else "Авто-поиск"
         )
-        cdp_open, active_port, _ = cookhook.check_cdp_status()
-        if cdp_open:
-            cdp_str = f"Активен (порт {active_port})"
-        else:
-            is_run = bool(cookhook.scan_running_processes_info())
-            cdp_str = "Не активен (браузер запущен без CDP)" if is_run else "Не активен"
+        wv_active = has_webview_session()
+        auth_source = meta.get("auth_source") or ("webview" if wv_active else ("browser" if cm.total_count > 0 else ""))
 
-        meta = cm.metadata
+        if auth_source == "webview" and wv_active:
+            auth_mode_label = "Встроенная сессия (WebView2)"
+            auto_refresh_label = "Активно в фоне (без браузера)"
+        elif pinned and str(pinned.get("engine") or "").lower() == "gecko":
+            auth_mode_label = f"Браузер: {pinned_str}"
+            auto_refresh_label = "Мгновенно в фоне (Firefox)"
+        elif pinned:
+            auth_mode_label = f"Браузер: {pinned_str}"
+            auto_refresh_label = "Авто-подхват при закрытии браузера"
+        elif cm.total_count > 0:
+            auth_mode_label = meta.get("browser") or "Браузер"
+            auto_refresh_label = "Авто-подхват при закрытии браузера"
+        else:
+            auth_mode_label = "Не настроена"
+            auto_refresh_label = "Ожидает входа"
+
+        legacy = cookhook.get_legacy_artifacts_status(store=self.store)
+
         return {
             "youtube_status": cm.youtube_status.upper(),
+            "auth_source": auth_source,
+            "auth_mode_label": auth_mode_label,
+            "auto_refresh_label": auto_refresh_label,
+            "has_webview_session": wv_active,
             "pinned_browser": pinned_str,
             "has_pinned": bool(pinned),
-            "cdp_status": cdp_str,
-            "cdp_active": cdp_open,
+            "cdp_status": auto_refresh_label,
+            "cdp_active": bool(wv_active or cm.is_ready),
             "total_cookies": cm.total_count,
             "youtube_cookies": meta.get("youtube_cookies", cm.total_count),
-            "session_date": meta.get("updated_at") or "неизвестно",
+            "session_date": meta.get("updated_at") or "",
+            "session_timestamp": int(meta.get("timestamp") or 0),
             "browser": meta.get("browser") or "",
+            "last_error": meta.get("last_error") or "",
+            "legacy_cleanup_needed": bool(legacy.get("has_legacy")),
+            "legacy_junctions": int(legacy.get("junctions_count", 0)),
+            "legacy_shortcuts": int(legacy.get("shortcuts_count", 0)),
             "is_ready": cm.is_ready,
         }
 

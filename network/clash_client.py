@@ -1,51 +1,133 @@
 # -*- coding: utf-8 -*-
 """
 network/clash_client.py
-Pooled HTTP keep-alive REST API client for sing-box Clash controller (http://127.0.0.1:9090).
-Uses trust_env=False so Windows system proxies (e.g. 127.0.0.1:10808) NEVER intercept local API calls.
+Lightweight stdlib keep-alive REST API client for sing-box Clash controller (http://127.0.0.1:9090).
+Uses http.client directly (zero requests/urllib3/OpenSSL/charset_normalizer RAM overhead in Daemon)
+and connects strictly to loopback so Windows system proxies (e.g. 127.0.0.1:10808) NEVER intercept it.
 """
 
 from __future__ import annotations
 
+import http.client
+import json
+import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional, Dict, Any
-
-import requests
-from requests.adapters import HTTPAdapter
+from typing import Optional, Dict, Any, Tuple, Set
 
 from .singbox_config import get_safe_node_tag
 
+_RETRYABLE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+)
+
 
 class ClashApiClient:
-    def __init__(self, api_port: int = 9090, host: str = "127.0.0.1", pool_size: int = 64):
+    def __init__(self, api_port: int = 9090, host: str = "127.0.0.1", pool_size: int = 8):
         self.api_port = int(api_port)
         self.host = host
         self.base_url = f"http://{host}:{self.api_port}"
-        self._session = requests.Session()
-        self._session.trust_env = False
-        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=max(8, int(pool_size)), max_retries=0)
-        self._session.mount("http://", adapter)
+        self._pool_size = max(1, int(pool_size))
+        self._tls = threading.local()
+        self._conns_lock = threading.Lock()
+        self._conns: Set[http.client.HTTPConnection] = set()
 
-    def close(self) -> None:
+    def _get_conn(self, timeout: float) -> http.client.HTTPConnection:
+        conn: Optional[http.client.HTTPConnection] = getattr(self._tls, "conn", None)
+        if conn is not None:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    self._drop_conn(conn)
+                    conn = None
+        if conn is None:
+            conn = http.client.HTTPConnection(self.host, self.api_port, timeout=timeout)
+            self._tls.conn = conn
+            with self._conns_lock:
+                self._conns.add(conn)
+        return conn
+
+    def _drop_conn(self, conn: Optional[http.client.HTTPConnection]) -> None:
+        if conn is None:
+            return
+        if getattr(self._tls, "conn", None) is conn:
+            self._tls.conn = None
+        with self._conns_lock:
+            self._conns.discard(conn)
         try:
-            self._session.close()
+            conn.close()
         except Exception:
             pass
 
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Optional[bytes] = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: float = 2.0,
+    ) -> Tuple[int, bytes]:
+        req_headers = {"Connection": "keep-alive"}
+        if headers:
+            req_headers.update(headers)
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            conn = self._get_conn(timeout)
+            try:
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                status = resp.status
+                if resp.will_close:
+                    self._drop_conn(conn)
+                return status, data
+            except _RETRYABLE_ERRORS as exc:
+                self._drop_conn(conn)
+                last_exc = exc
+                if attempt == 0:
+                    continue
+                raise
+            except Exception:
+                self._drop_conn(conn)
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise ConnectionError("Clash API request failed")
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        self._tls = threading.local()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def is_alive(self, timeout: float = 0.8) -> bool:
         try:
-            resp = self._session.get(f"{self.base_url}/version", timeout=timeout)
-            return resp.status_code in (200, 204)
+            status, _ = self._request("GET", "/version", timeout=timeout)
+            return status in (200, 204)
         except Exception:
             return False
 
     def get_proxies(self, timeout: float = 2.0) -> Dict[str, Any]:
         try:
-            resp = self._session.get(f"{self.base_url}/proxies", timeout=timeout)
-            if resp.status_code == 200:
-                data = resp.json()
-                return data if isinstance(data, dict) else {}
+            status, data = self._request("GET", "/proxies", timeout=timeout)
+            if status == 200 and data:
+                parsed = json.loads(data.decode("utf-8", errors="replace"))
+                return parsed if isinstance(parsed, dict) else {}
         except Exception:
             pass
         return {}
@@ -57,10 +139,17 @@ class ClashApiClient:
     def select_proxy(self, node_tag: str, selector: str = "GLOBAL", timeout: float = 2.0) -> bool:
         safe_tag = get_safe_node_tag(node_tag)
         quoted_sel = urllib.parse.quote(selector, safe="")
-        url = f"{self.base_url}/proxies/{quoted_sel}"
+        path = f"/proxies/{quoted_sel}"
+        payload = json.dumps({"name": safe_tag}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         try:
-            resp = self._session.put(url, json={"name": safe_tag}, timeout=timeout)
-            return resp.status_code in (200, 204)
+            status, _ = self._request(
+                "PUT",
+                path,
+                body=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=timeout,
+            )
+            return status in (200, 204)
         except Exception:
             return False
 
@@ -73,13 +162,13 @@ class ClashApiClient:
         safe_tag = get_safe_node_tag(node_tag)
         encoded_url = urllib.parse.quote(target_url, safe="")
         quoted_tag = urllib.parse.quote(safe_tag, safe="")
-        req_url = f"{self.base_url}/proxies/{quoted_tag}/delay?url={encoded_url}&timeout={int(timeout_ms)}"
+        path = f"/proxies/{quoted_tag}/delay?url={encoded_url}&timeout={int(timeout_ms)}"
         try:
-            resp = self._session.get(req_url, timeout=(timeout_ms / 1000.0) + 1.2)
-            if resp.status_code != 200:
+            status, data = self._request("GET", path, timeout=(timeout_ms / 1000.0) + 1.2)
+            if status != 200 or not data:
                 return None
-            data = resp.json()
-            delay = data.get("delay")
+            parsed = json.loads(data.decode("utf-8", errors="replace"))
+            delay = parsed.get("delay") if isinstance(parsed, dict) else None
             return int(delay) if delay is not None else None
         except Exception:
             return None

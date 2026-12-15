@@ -34,7 +34,9 @@ logger = logging.getLogger("daemon.proxy_supervisor")
 
 PROXY_SYNC_INTERVAL = 45 * 60          # default 45 minutes (overridden per profile.refresh_interval_min)
 USER_INACTIVITY_THRESHOLD = 15 * 60    # exported for other daemon supervisors (Cookie/Ytdlp)
-HEALTH_PROBE_INTERVAL = 10.0           # gentle cadence (~6 probes/min)
+HEALTH_PROBE_INTERVAL = 10.0           # gentle cadence (~6 probes/min) when active
+IDLE_STANDBY_PROBE_INTERVAL = 60.0     # low-wakeup cadence when user is idle & 10808 is off
+IDLE_SHARED_STANDBY_INTERVAL = 20.0    # keeps 10808 watchdog responsive while easing standby probes
 ACTIVE_SHARED_RECHECK_SEC = 20.0       # active 10808 node ping cadence (never paused by downloads!)
 ACTIVE_SHARED_DEEP_YTM_SEC = 75.0      # periodic real YTM 403 check on active 10808 node (fast failover on free IPs)
 HEALTH_OFFLINE_BACKOFF = 12.0          # pause briefly when local network appears offline
@@ -138,8 +140,12 @@ class ProxySupervisor:
                 if last_ts > 0 and (now - last_ts) >= interval_sec:
                     return pid, "плановое фоновое"
 
-                # 3. Initial auto-seed for an empty URL profile that has never synced yet (only for active/shared)
-                if last_ts == 0 and not prof.nodes and pid in (dl_pid, sh_pid) and prof.source_type == "url":
+                # 3. Initial auto-seed for an empty profile with configured sources that has never synced yet (only for active/shared)
+                has_sources = (
+                    prof.source_type == "url"
+                    or bool(self.pm.get_custom_proxies_text(pid).strip())
+                )
+                if last_ts == 0 and not prof.nodes and pid in (dl_pid, sh_pid) and has_sources:
                     last_lp = self._last_low_pool_sync_by_profile.get(pid, 0.0)
                     if (now - last_lp) >= LOW_POOL_SYNC_COOLDOWN:
                         return pid, "первичное наполнение"
@@ -225,7 +231,11 @@ class ProxySupervisor:
         now_mono = time.monotonic()
         if (now_mono - self._last_flush_time) >= HEALTH_FLUSH_INTERVAL:
             self._last_flush_time = now_mono
-            self.pm.flush_health_changes()
+            if self.pm.flush_health_changes() and callable(self.on_after_work):
+                try:
+                    self.on_after_work()
+                except Exception:
+                    pass
         return res
 
     def _probe_active_shared_watchdog(self, now_mono: float, force_deep: bool = False) -> Optional[dict]:
@@ -285,7 +295,15 @@ class ProxySupervisor:
     def _step(self) -> float:
         """Executes one supervisor tick (Tier 1 watchdog, sleep/wake check, Tier 3 bg refresh, Tier 2 standby probe)."""
         tick_start = time.monotonic()
-        wait_sec = self.probe_interval
+        is_user_idle = (time.time() - self.last_user_activity) >= USER_INACTIVITY_THRESHOLD
+        if is_user_idle:
+            eff_interval = max(
+                self.probe_interval,
+                IDLE_SHARED_STANDBY_INTERVAL if self.pm.shared_port_enabled else IDLE_STANDBY_PROBE_INTERVAL,
+            )
+        else:
+            eff_interval = self.probe_interval
+        wait_sec = eff_interval
         try:
             # 0. Windows Sleep/Hibernate wakeup detection
             cur_offset = time.time() - tick_start
@@ -338,7 +356,7 @@ class ProxySupervisor:
                     wait_sec = HEALTH_OFFLINE_BACKOFF
                 else:
                     elapsed = time.monotonic() - tick_start
-                    wait_sec = max(0.5, self.probe_interval - elapsed)
+                    wait_sec = max(0.5, eff_interval - elapsed)
             else:
                 wait_sec = 5.0
         except Exception as e:

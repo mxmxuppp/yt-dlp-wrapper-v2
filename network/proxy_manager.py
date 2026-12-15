@@ -530,16 +530,43 @@ class ProxyManager:
         return total_bytes
 
     def get_custom_proxies_text(self, profile_id: Optional[str] = None) -> str:
-        pid = profile_id or self.active_profile_id
-        sec, name = self._custom_proxies_location(pid)
-        return self.store.get_compressed_text(sec, name, "")
+        with self._lock:
+            pid = profile_id or self.active_profile_id
+            sec, name = self._custom_proxies_location(pid)
+            txt = self.store.get_compressed_text(sec, name, "")
+            if txt.strip():
+                return txt
+            prof = self.profiles.get(pid)
+            if prof is not None and prof.source_type == "url" and prof.subscription_url:
+                return prof.subscription_url
+            return txt
 
     def set_custom_proxies_text(self, raw_text: str, profile_id: Optional[str] = None) -> int:
-        """Compresses and stores cleaned custom proxy list for a profile."""
-        pid = profile_id or self.active_profile_id
-        cleaned = clean_custom_proxies_text(raw_text)
-        sec, name = self._custom_proxies_location(pid)
-        return self.store.set_compressed_text(sec, name, cleaned)
+        """Compresses and stores cleaned multi-list proxy sources (URLs and/or raw proxy links) for a profile."""
+        with self._lock:
+            pid = profile_id or self.active_profile_id
+            cleaned = clean_custom_proxies_text(raw_text)
+            sec, name = self._custom_proxies_location(pid)
+            comp = self.store.set_compressed_text(sec, name, cleaned)
+            prof = self.profiles.get(pid)
+            if prof is not None:
+                prof.source_type = "custom"
+                prof.etag = ""
+                prof.last_modified = ""
+                self._save_locked(profile_id=pid)
+            return comp
+
+    def _summarize_profile_sources_locked(self, prof: ProxyProfile) -> Tuple[int, str]:
+        sec, name = self._custom_proxies_location(prof.id)
+        raw = self.store.get_compressed_text(sec, name, "")
+        if not raw.strip() and prof.source_type == "url" and prof.subscription_url:
+            raw = prof.subscription_url
+        lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not lines:
+            return 0, "Пустой список"
+        if len(lines) == 1:
+            return 1, lines[0]
+        return len(lines), f"{lines[0]} (+{len(lines) - 1})"
 
     # --- Multi-Profile CRUD & Role Binding ---
 
@@ -551,14 +578,16 @@ class ProxyManager:
                 prof = self.profiles.get(pid)
                 if prof is None:
                     continue
-                out.append(
-                    prof.to_summary_dict(
-                        is_active=(pid == self.active_profile_id),
-                        is_download=(pid == self.active_profile_id),
-                        is_shared=(pid == eff_shared),
-                        is_syncing=(self.is_syncing and self.syncing_profile_id == pid),
-                    )
+                summary = prof.to_summary_dict(
+                    is_active=(pid == self.active_profile_id),
+                    is_download=(pid == self.active_profile_id),
+                    is_shared=(pid == eff_shared),
+                    is_syncing=(self.is_syncing and self.syncing_profile_id == pid),
                 )
+                src_count, src_preview = self._summarize_profile_sources_locked(prof)
+                summary["sources_count"] = src_count
+                summary["sources_preview"] = src_preview
+                out.append(summary)
             return out
 
     def create_profile(
@@ -655,10 +684,10 @@ class ProxyManager:
             if src is None:
                 return False, "Исходный профиль не найден", None
             name = (new_name or f"{src.name} (копия)").strip()[:48]
-            custom_txt = self.get_custom_proxies_text(profile_id=src.id) if src.source_type == "custom" else ""
+            custom_txt = self.get_custom_proxies_text(profile_id=src.id)
             ok, err, dup = self.create_profile(
                 name=name,
-                source_type=src.source_type,
+                source_type="custom" if custom_txt.strip() else src.source_type,
                 subscription_url=src.subscription_url,
                 custom_text=custom_txt,
                 filters=dict(src.filters),

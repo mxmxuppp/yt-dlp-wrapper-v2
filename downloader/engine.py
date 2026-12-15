@@ -13,21 +13,88 @@ import threading
 from typing import Dict, Any, Optional, List, Tuple
 
 _log = logging.getLogger("downloader.engine")
-try:
-    from core.paths import ensure_local_ytdlp_in_path
-    ensure_local_ytdlp_in_path()
-except Exception:
-    pass
-
-import yt_dlp
-from yt_dlp.utils import DownloadError, GeoRestrictedError
-from downloader.ytdlp_hooks import install_ytdlp_runtime_hooks
-
-install_ytdlp_runtime_hooks()
 
 from .models import DownloadCancelledError, DownloaderException
-from .thumbnail_processor import SmartThumbnailPostProcessor
 from scraper.models import clean_ytm_author
+
+_YTDLP_LOCK = threading.RLock()
+_YTDLP_READY = False
+_DEFAULT_ROBUST_YDL_CLS: Any = None
+
+
+def _ensure_ytdlp_loaded() -> Any:
+    """Lazily imports yt_dlp, installs embedded runtime hooks, and defines RobustYoutubeDL."""
+    global _YTDLP_READY, _DEFAULT_ROBUST_YDL_CLS
+    if _YTDLP_READY and _DEFAULT_ROBUST_YDL_CLS is not None:
+        return _DEFAULT_ROBUST_YDL_CLS
+
+    with _YTDLP_LOCK:
+        if _YTDLP_READY and _DEFAULT_ROBUST_YDL_CLS is not None:
+            return _DEFAULT_ROBUST_YDL_CLS
+
+        try:
+            from core.paths import ensure_local_ytdlp_in_path
+            ensure_local_ytdlp_in_path()
+        except Exception:
+            pass
+
+        import yt_dlp
+        from downloader.ytdlp_hooks import install_ytdlp_runtime_hooks
+
+        install_ytdlp_runtime_hooks()
+
+        class RobustYoutubeDL(yt_dlp.YoutubeDL):
+            """
+            Расширенный класс YoutubeDL с защитой от сбоев субтитров:
+            1. Сохраняет авторские, автогенерируемые (ASR) и переведённые (&tlang=...) субтитры.
+            2. Оборачивает запись субтитров в режим отказоустойчивости (ignoreerrors=True на время _write_subtitles),
+               чтобы любые сетевые сбои субтитров (429, 404, тайм-аут) выводили предупреждение,
+               но никогда не прерывали загрузку основного видео/аудио потока.
+            """
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.cancel_event = self.params.get("cancel_event")
+
+            def process_info(self, info_dict):
+                if isinstance(info_dict, dict):
+                    webpage_url = str(info_dict.get("webpage_url") or info_dict.get("original_url") or "").lower()
+                    if self.params.get("strip_ytm_topic") or "music.youtube.com" in webpage_url:
+                        for field in ("artist", "uploader", "channel", "creator", "album_artist"):
+                            val = info_dict.get(field)
+                            if isinstance(val, str) and val.strip():
+                                info_dict[field] = clean_ytm_author(val)
+                        artists = info_dict.get("artists")
+                        if isinstance(artists, list):
+                            info_dict["artists"] = [
+                                clean_ytm_author(a) if isinstance(a, str) else a
+                                for a in artists
+                            ]
+                return super().process_info(info_dict)
+
+            def trouble(self, *args, **kwargs):
+                if self.cancel_event and self.cancel_event.is_set():
+                    raise DownloadCancelledError("Загрузка отменена")
+                return super().trouble(*args, **kwargs)
+
+            def _write_subtitles(self, info_dict, filename):
+                orig_ignore = self.params.get("ignoreerrors")
+                try:
+                    self.params["ignoreerrors"] = True
+                    return super()._write_subtitles(info_dict, filename)
+                finally:
+                    self.params["ignoreerrors"] = orig_ignore
+
+        _DEFAULT_ROBUST_YDL_CLS = RobustYoutubeDL
+        globals().setdefault("RobustYoutubeDL", RobustYoutubeDL)
+        _YTDLP_READY = True
+        return _DEFAULT_ROBUST_YDL_CLS
+
+
+def __getattr__(name: str) -> Any:
+    if name == "RobustYoutubeDL":
+        return _ensure_ytdlp_loaded()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class DownloaderLogger:
@@ -49,49 +116,6 @@ class DownloaderLogger:
 
     def error(self, msg: str) -> None:
         self.errors.append(msg)
-
-
-class RobustYoutubeDL(yt_dlp.YoutubeDL):
-    """
-    Расширенный класс YoutubeDL с защитой от сбоев субтитров:
-    1. Сохраняет авторские, автогенерируемые (ASR) и переведённые (&tlang=...) субтитры.
-    2. Оборачивает запись субтитров в режим отказоустойчивости (ignoreerrors=True на время _write_subtitles),
-       чтобы любые сетевые сбои субтитров (429, 404, тайм-аут) выводили предупреждение,
-       но никогда не прерывали загрузку основного видео/аудио потока.
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.cancel_event = self.params.get("cancel_event")
-
-    def process_info(self, info_dict):
-        if isinstance(info_dict, dict):
-            webpage_url = str(info_dict.get("webpage_url") or info_dict.get("original_url") or "").lower()
-            if self.params.get("strip_ytm_topic") or "music.youtube.com" in webpage_url:
-                for field in ("artist", "uploader", "channel", "creator", "album_artist"):
-                    val = info_dict.get(field)
-                    if isinstance(val, str) and val.strip():
-                        info_dict[field] = clean_ytm_author(val)
-                artists = info_dict.get("artists")
-                if isinstance(artists, list):
-                    info_dict["artists"] = [
-                        clean_ytm_author(a) if isinstance(a, str) else a
-                        for a in artists
-                    ]
-        return super().process_info(info_dict)
-
-    def trouble(self, *args, **kwargs):
-        if self.cancel_event and self.cancel_event.is_set():
-            raise DownloadCancelledError("Загрузка отменена")
-        return super().trouble(*args, **kwargs)
-
-    def _write_subtitles(self, info_dict, filename):
-        orig_ignore = self.params.get("ignoreerrors")
-        try:
-            self.params["ignoreerrors"] = True
-            return super()._write_subtitles(info_dict, filename)
-        finally:
-            self.params["ignoreerrors"] = orig_ignore
 
 
 class YtdlpDownloadEngine:
@@ -116,6 +140,15 @@ class YtdlpDownloadEngine:
         if cancel_event and cancel_event.is_set():
             raise DownloadCancelledError("Загрузка отменена до начала исполнения")
 
+        ydl_cls = globals().get("RobustYoutubeDL")
+        if ydl_cls is None:
+            ydl_cls = _ensure_ytdlp_loaded()
+        else:
+            _ensure_ytdlp_loaded()
+
+        from yt_dlp.utils import DownloadError, GeoRestrictedError
+        from .thumbnail_processor import SmartThumbnailPostProcessor
+
         logger = ydl_opts.get("logger")
         if not logger:
             logger = DownloaderLogger()
@@ -125,7 +158,7 @@ class YtdlpDownloadEngine:
             ydl_opts["cancel_event"] = cancel_event
 
         try:
-            with RobustYoutubeDL(ydl_opts) as ydl:
+            with ydl_cls(ydl_opts) as ydl:
                 # Добавляем наш умный обработчик обложек (обрезка полос для музыки 1:1)
                 smart_thumb_pp = SmartThumbnailPostProcessor(
                     downloader=ydl,

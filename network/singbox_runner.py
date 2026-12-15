@@ -12,9 +12,12 @@ import atexit
 import hashlib
 import json
 import logging
+import os
 import re
 import socket
+import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from .singbox_config import generate_singbox_config, DEFAULT_LISTEN_PORT, DEFAULT_CLASH_API_PORT
@@ -26,12 +29,29 @@ logger = logging.getLogger("network.singbox_runner")
 _BAD_OUTBOUND_IDX_RE = re.compile(r"(?:initialize\s+outbound|outbounds)\[(\d+)\]", re.IGNORECASE)
 _PROTECTED_OUTBOUND_TYPES = {"selector", "urltest", "direct", "block", "dns"}
 
-try:
-    from . import _libbox
-    _LIBBOX_AVAILABLE = True
-except Exception:
-    _libbox = None  # type: ignore
-    _LIBBOX_AVAILABLE = False
+_LIBBOX_LOCK = threading.Lock()
+_libbox: Any = None
+_LIBBOX_LOAD_TRIED = False
+_LIBBOX_BINARY_EXISTS = any(Path(__file__).resolve().parent.glob("_libbox*.pyd"))
+
+
+def _get_libbox() -> Any:
+    """Lazily imports _libbox.pyd (with low-memory Go GC defaults) only when sing-box actually starts."""
+    global _libbox, _LIBBOX_LOAD_TRIED
+    if _LIBBOX_LOAD_TRIED:
+        return _libbox
+    with _LIBBOX_LOCK:
+        if _LIBBOX_LOAD_TRIED:
+            return _libbox
+        os.environ.setdefault("GOGC", "20")
+        os.environ.setdefault("GOMEMLIMIT", "24MiB")
+        try:
+            from . import _libbox as _mod
+            _libbox = _mod
+        except Exception:
+            _libbox = None
+        _LIBBOX_LOAD_TRIED = True
+        return _libbox
 
 
 def is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
@@ -96,19 +116,21 @@ class SingboxRunner:
 
     @property
     def is_available(self) -> bool:
-        return _LIBBOX_AVAILABLE
+        if _LIBBOX_LOAD_TRIED:
+            return _libbox is not None
+        return _LIBBOX_BINARY_EXISTS
 
     @property
     def status(self) -> str:
-        if not _LIBBOX_AVAILABLE:
+        if not self.is_available:
             return ProxyStatus.NO_BINARY
-        if _libbox.is_running():
+        if _libbox is not None and _libbox.is_running():
             return ProxyStatus.RUNNING
         return self._status
 
     @property
     def is_running(self) -> bool:
-        if _LIBBOX_AVAILABLE and _libbox.is_running():
+        if _libbox is not None and _libbox.is_running():
             return True
         return False
 
@@ -126,7 +148,8 @@ class SingboxRunner:
         shared_tag: Optional[str] = None,
         worker_ports: Optional[Sequence[int]] = None,
     ) -> bool:
-        if not _LIBBOX_AVAILABLE:
+        libbox = _get_libbox()
+        if libbox is None:
             self._status = ProxyStatus.NO_BINARY
             self.last_error = "Модуль _libbox.pyd недоступен"
             return False
@@ -165,7 +188,7 @@ class SingboxRunner:
 
         for _ in range(max_prune_attempts + 1):
             try:
-                _libbox.start(config_json)
+                libbox.start(config_json)
                 started_ok = True
                 break
             except Exception as e:
@@ -197,7 +220,7 @@ class SingboxRunner:
                 self.last_error = None
                 return True
             time.sleep(0.03)
-        if _libbox.is_running():
+        if libbox.is_running():
             self._status = ProxyStatus.RUNNING
             self.last_error = None
             return True
@@ -269,7 +292,7 @@ class SingboxRunner:
         )
 
     def stop(self) -> None:
-        if _LIBBOX_AVAILABLE and _libbox.is_running():
+        if _libbox is not None and _libbox.is_running():
             try:
                 _libbox.stop()
             except Exception:

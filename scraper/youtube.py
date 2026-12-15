@@ -7,12 +7,16 @@ scraper/youtube.py
 без JS-дешифровки сигнатур, а также имеет заложенную масштабируемость для плейлистов.
 """
 
+from __future__ import annotations
+
 import re
 import time
 import threading
 from urllib.parse import urlparse, parse_qs
-from typing import Optional, Dict, Any, List
-import requests
+from typing import Optional, Dict, Any, List, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import requests
 
 from .models import (
     MediaMetadata,

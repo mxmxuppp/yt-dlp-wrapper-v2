@@ -122,6 +122,48 @@ def get_app_update_dir() -> Path:
     return d
 
 
+def get_yt_session_dir() -> Path:
+    """Returns %LOCALAPPDATA%\\yt-dlp-wrapper\\yt_session for isolated WebView2 YouTube auth."""
+    d = get_local_appdata_dir() / "yt_session"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_ui_profile_dir() -> Path:
+    """Returns a single reusable WebView2 profile dir for the UI (fast cold-start, zero tmp leaks)."""
+    d = get_local_appdata_dir() / "ui_profile"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def cleanup_orphaned_webview_tmp_dirs(min_age_seconds: float = 300.0) -> int:
+    """Removes legacy orphaned pywebview tmp* WebView2 folders from %LOCALAPPDATA%\\yt-dlp-wrapper\\tmp."""
+    import shutil
+    import time
+
+    removed = 0
+    try:
+        tmp_dir = get_app_tmp_dir()
+        if not tmp_dir.is_dir():
+            return 0
+        now = time.time()
+        for entry in tmp_dir.iterdir():
+            if not entry.is_dir() or not entry.name.startswith("tmp"):
+                continue
+            if not (entry / "EBWebView").exists():
+                continue
+            try:
+                if min_age_seconds > 0 and (now - entry.stat().st_mtime) < min_age_seconds:
+                    continue
+                shutil.rmtree(entry, ignore_errors=False)
+                removed += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return removed
+
+
 def get_local_install_dir() -> Path:
     """Returns %LOCALAPPDATA%\\yt-dlp-wrapper\\app where the program installs itself (does not create it)."""
     return get_local_appdata_dir() / "app"

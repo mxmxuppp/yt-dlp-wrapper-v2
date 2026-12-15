@@ -122,15 +122,25 @@ from core.paths import (
 init_secure_temp_env()
 
 
-def _configure_logging() -> None:
+def _configure_logging(is_daemon: bool = False) -> None:
+    from logging.handlers import RotatingFileHandler
+
     handlers: list[logging.Handler] = []
     if sys.stderr and hasattr(sys.stderr, "write"):
         handlers.append(logging.StreamHandler(sys.stderr))
     else:
         handlers.append(logging.NullHandler())
     try:
-        log_path = get_app_tmp_dir() / "daemon.log"
-        handlers.append(logging.FileHandler(str(log_path), encoding="utf-8", mode="a"))
+        log_name = "daemon.log" if is_daemon else "ui.log"
+        log_path = get_app_tmp_dir() / log_name
+        handlers.append(
+            RotatingFileHandler(
+                str(log_path),
+                maxBytes=1_000_000,
+                backupCount=1,
+                encoding="utf-8",
+            )
+        )
     except Exception:
         pass
     logging.basicConfig(
@@ -225,11 +235,12 @@ def _handle_integration_cli(args: list[str]) -> bool:
 
 
 def main() -> None:
-    _configure_logging()
+    args = sys.argv[1:]
+    is_daemon_mode = ("--daemon" in args or "--autostart" in args)
+    _configure_logging(is_daemon=is_daemon_mode)
     unblocked = unblock_motw_files(_PROJECT_ROOT)
     if unblocked:
         logging.getLogger("main").info("Снята метка Zone.Identifier с %d файлов", unblocked)
-    args = sys.argv[1:]
 
     if "--version" in args:
         from core.version import APP_VERSION
@@ -263,7 +274,10 @@ def main() -> None:
         return
 
     # Resident Daemon mode (NEVER loads yt-dlp, quickjs, pywebview, PIL, mutagen, tkinter)
-    if "--daemon" in args or "--autostart" in args:
+    if is_daemon_mode:
+        # Keep in-process Go (_libbox.pyd) GC aggressive & memory-bounded in background
+        os.environ.setdefault("GOGC", "20")
+        os.environ.setdefault("GOMEMLIMIT", "24MiB")
         if sys.platform == "win32":
             try:
                 import ctypes

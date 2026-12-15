@@ -9,20 +9,30 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import http.cookiejar
+import gzip
 import ipaddress
 import json
+import socket
+import ssl
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-
-import requests
-from requests.adapters import HTTPAdapter
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from .models import ProxyNode
 from .singbox_config import build_node_outbound
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+        return True
+    return any(cls.__name__ == "Timeout" for cls in type(exc).__mro__)
 
 GOOGLE_SW_DATA_URLS = [
     "https://music.youtube.com/sw.js_data",
@@ -70,23 +80,258 @@ UDP_PROXY_TYPES: Set[str] = {"hysteria2", "hy2", "tuic", "wireguard"}
 _YT_CONSENT_COOKIE = "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"
 
 
-def create_probe_session(proxy_url: Optional[str] = None, pool_size: int = 12) -> requests.Session:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class StdlibProbeResponse:
+    """Lightweight requests.Response-compatible wrapper backed by stdlib urllib/http.client."""
+
+    def __init__(
+        self,
+        status_code: int,
+        url: str,
+        headers: Any,
+        raw_fp: Any = None,
+        content: Optional[bytes] = None,
+    ) -> None:
+        self.status_code = int(status_code)
+        self.url = str(url or "")
+        self.headers = headers
+        self._fp = raw_fp
+        self._content: Optional[bytes] = content
+        self._text: Optional[str] = None
+
+    def _decode_bytes(self, raw: bytes) -> bytes:
+        enc = ""
+        if self.headers is not None:
+            enc = str(self.headers.get("Content-Encoding") or "").strip().lower()
+        if not raw or not enc:
+            return raw
+        try:
+            if "gzip" in enc:
+                return gzip.decompress(raw)
+            if "deflate" in enc:
+                try:
+                    return zlib.decompress(raw)
+                except zlib.error:
+                    return zlib.decompress(raw, -zlib.MAX_WBITS)
+        except Exception:
+            return raw
+        return raw
+
+    @property
+    def content(self) -> bytes:
+        if self._content is None:
+            if self._fp is None:
+                self._content = b""
+            else:
+                try:
+                    self._content = self._decode_bytes(self._fp.read())
+                finally:
+                    self.close()
+        return self._content
+
+    @property
+    def text(self) -> str:
+        if self._text is None:
+            self._text = self.content.decode("utf-8", errors="replace")
+        return self._text
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+    def iter_content(self, chunk_size: int = 32768) -> Iterator[bytes]:
+        size = max(1024, int(chunk_size or 32768))
+        if self._content is not None:
+            data = self._content
+            for i in range(0, len(data), size):
+                yield data[i:i + size]
+            return
+        if self._fp is None:
+            return
+        enc = ""
+        if self.headers is not None:
+            enc = str(self.headers.get("Content-Encoding") or "").strip().lower()
+        decomp = None
+        if "gzip" in enc:
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif "deflate" in enc:
+            decomp = zlib.decompressobj()
+        try:
+            while True:
+                chunk = self._fp.read(size)
+                if not chunk:
+                    if decomp is not None:
+                        tail = decomp.flush()
+                        if tail:
+                            yield tail
+                    break
+                if decomp is not None:
+                    out = decomp.decompress(chunk)
+                    if out:
+                        yield out
+                else:
+                    yield chunk
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        fp = self._fp
+        self._fp = None
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+
+
+class StdlibProbeSession:
     """
-    Creates an isolated keep-alive requests.Session:
-    - trust_env=False so Windows system proxy (e.g. 127.0.0.1:10808) never hijacks probes.
-    - No-op cookie policy (thread-safe across concurrent probes, zero cookie bleed between checks).
-    - Reuses TCP+TLS sockets across multiple probes on the same proxy node.
-    - Sends Accept-Encoding: gzip, deflate automatically via requests/urllib3.
+    Zero-requests, thread-safe HTTP probe session using Python stdlib urllib.request:
+    - Explicitly bypasses Windows system proxies (ProxyHandler({}) when proxy_url is None).
+    - Zero cookie storage / bleed across concurrent probes.
+    - Supports GET/POST, JSON payloads, gzip/deflate, redirects, streaming iter_content, and timeouts.
     """
-    sess = requests.Session()
-    sess.trust_env = False
-    sess.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
-    if proxy_url:
-        sess.proxies = {"http": proxy_url, "https": proxy_url}
-    adapter = HTTPAdapter(pool_connections=4, pool_maxsize=max(4, int(pool_size)), max_retries=0)
-    sess.mount("http://", adapter)
-    sess.mount("https://", adapter)
-    return sess
+
+    def __init__(self, proxy_url: Optional[str] = None, pool_size: int = 12) -> None:
+        self.proxy_url = proxy_url
+        self.pool_size = max(1, int(pool_size))
+        self._ssl_ctx = ssl.create_default_context()
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else {}
+        proxy_handler = urllib.request.ProxyHandler(proxies)
+        https_handler = urllib.request.HTTPSHandler(context=self._ssl_ctx)
+        self._opener = urllib.request.build_opener(proxy_handler, https_handler)
+        self._no_redirect_opener = urllib.request.build_opener(
+            proxy_handler,
+            https_handler,
+            _NoRedirectHandler(),
+        )
+
+    @staticmethod
+    def _normalize_timeout(timeout: Union[float, int, Tuple[float, float], None]) -> float:
+        if timeout is None:
+            return 4.0
+        if isinstance(timeout, (tuple, list)) and len(timeout) >= 2:
+            vals = [float(x) for x in timeout if x is not None]
+            return max(0.2, max(vals)) if vals else 4.0
+        return max(0.2, float(timeout))
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        json_body: Any = None,
+        timeout: Union[float, int, Tuple[float, float], None] = 4.0,
+        allow_redirects: bool = True,
+        stream: bool = False,
+    ) -> StdlibProbeResponse:
+        req_headers: Dict[str, str] = {}
+        if headers:
+            req_headers.update({str(k): str(v) for k, v in headers.items()})
+        if not any(k.lower() == "accept-encoding" for k in req_headers):
+            req_headers["Accept-Encoding"] = "gzip, deflate"
+
+        data_bytes: Optional[bytes] = None
+        if json_body is not None:
+            data_bytes = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if not any(k.lower() == "content-type" for k in req_headers):
+                req_headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
+        opener = self._opener if allow_redirects else self._no_redirect_opener
+        eff_timeout = self._normalize_timeout(timeout)
+
+        try:
+            raw = opener.open(req, timeout=eff_timeout)
+        except urllib.error.HTTPError as err:
+            try:
+                body = err.read() if err.fp is not None else b""
+            except Exception:
+                body = b""
+            finally:
+                try:
+                    err.close()
+                except Exception:
+                    pass
+            resp = StdlibProbeResponse(
+                status_code=err.code,
+                url=err.geturl() or url,
+                headers=err.headers,
+                content=None,
+            )
+            resp._content = resp._decode_bytes(body)
+            return resp
+        except urllib.error.URLError as err:
+            if isinstance(err.reason, (TimeoutError, socket.timeout)):
+                raise TimeoutError(str(err.reason)) from err
+            raise
+
+        status = getattr(raw, "status", None) or raw.getcode() or 200
+        final_url = raw.geturl() or url
+        resp = StdlibProbeResponse(
+            status_code=status,
+            url=final_url,
+            headers=raw.headers,
+            raw_fp=raw,
+        )
+        if not stream:
+            _ = resp.content
+        return resp
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: Union[float, int, Tuple[float, float], None] = 4.0,
+        allow_redirects: bool = True,
+        stream: bool = False,
+    ) -> StdlibProbeResponse:
+        return self._request(
+            "GET",
+            url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+            stream=stream,
+        )
+
+    def post(
+        self,
+        url: str,
+        *,
+        json: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: Union[float, int, Tuple[float, float], None] = 4.0,
+        allow_redirects: bool = True,
+        stream: bool = False,
+    ) -> StdlibProbeResponse:
+        return self._request(
+            "POST",
+            url,
+            headers=headers,
+            json_body=json,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+            stream=stream,
+        )
+
+    def close(self) -> None:
+        pass
+
+
+def create_probe_session(proxy_url: Optional[str] = None, pool_size: int = 12) -> StdlibProbeSession:
+    """
+    Creates an isolated zero-requests stdlib HTTP probe session:
+    - Explicitly ignores Windows system proxy (e.g. 127.0.0.1:10808) so probes never loop.
+    - Stateless cookie handling (thread-safe across concurrent probes, zero cookie bleed).
+    - Sends Accept-Encoding: gzip, deflate automatically without pulling in requests/urllib3/charset_normalizer.
+    """
+    return StdlibProbeSession(proxy_url=proxy_url, pool_size=pool_size)
 
 
 def _elapsed_ms(t0: float) -> int:
@@ -369,7 +614,7 @@ def parse_google_sw_data(text: str) -> Tuple[Optional[str], Optional[str]]:
 def check_outbound_egress(
     proxy_url: Optional[str] = None,
     timeout: float = 3.5,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
     allow_non_google_geo: bool = False,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """
@@ -445,7 +690,7 @@ def check_outbound_egress(
 def check_outbound_country(
     proxy_url: Optional[str] = None,
     timeout: float = 3.5,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Resolves outbound (country, egress_ip). Uses non-Google GeoIP fallback when checking direct host."""
     country, ip, _ = check_outbound_egress(
@@ -464,7 +709,7 @@ def check_outbound_country(
 def probe_ytm_region(
     proxy_url: Optional[str],
     timeout: float = 4.0,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Checks that music.youtube.com is regionally available (handles EU consent wall, rejects 403/sorry/coming-soon)."""
     t0 = time.perf_counter()
@@ -506,9 +751,9 @@ def probe_ytm_region(
         if len(body) < 4000 and "ytcfg" not in low:
             return _probe_result(False, status, t0, "Пустой ответ YTM")
         return _probe_result(True, status, t0, "OK")
-    except requests.exceptions.Timeout:
-        return _probe_result(False, None, t0, "Timeout")
     except Exception as e:
+        if _is_timeout_error(e):
+            return _probe_result(False, None, t0, "Timeout")
         return _probe_result(False, None, t0, type(e).__name__)
     finally:
         if close_sess:
@@ -518,7 +763,7 @@ def probe_ytm_region(
 def probe_ytm_next(
     proxy_url: Optional[str],
     timeout: float = 4.0,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Checks music.youtube.com/youtubei/v1/next (rejects 403 queue/list blocks without faking gl=US)."""
     t0 = time.perf_counter()
@@ -560,9 +805,9 @@ def probe_ytm_next(
         if "contents" in data or "currentVideoEndpoint" in data:
             return _probe_result(True, status, t0, "OK")
         return _probe_result(False, status, t0, "Нет contents")
-    except requests.exceptions.Timeout:
-        return _probe_result(False, None, t0, "Timeout")
     except Exception as e:
+        if _is_timeout_error(e):
+            return _probe_result(False, None, t0, "Timeout")
         return _probe_result(False, None, t0, type(e).__name__)
     finally:
         if close_sess:
@@ -572,7 +817,7 @@ def probe_ytm_next(
 def probe_ytm_browse(
     proxy_url: Optional[str],
     timeout: float = 4.0,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Checks music.youtube.com/youtubei/v1/browse (FEmusic_home, rejects 403 / empty browse)."""
     t0 = time.perf_counter()
@@ -610,9 +855,9 @@ def probe_ytm_browse(
         if isinstance(data, dict) and "error" not in data and "contents" in data:
             return _probe_result(True, status, t0, "OK")
         return _probe_result(False, status, t0, "Нет contents")
-    except requests.exceptions.Timeout:
-        return _probe_result(False, None, t0, "Timeout")
     except Exception as e:
+        if _is_timeout_error(e):
+            return _probe_result(False, None, t0, "Timeout")
         return _probe_result(False, None, t0, type(e).__name__)
     finally:
         if close_sess:
@@ -622,7 +867,7 @@ def probe_ytm_browse(
 def probe_ytm_song(
     proxy_url: Optional[str],
     timeout: float = 4.5,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Checks genius.com/api/search/song?q=... (rejects Cloudflare 403 / 429 on lyrics/song lookups)."""
     t0 = time.perf_counter()
@@ -651,9 +896,9 @@ def probe_ytm_song(
         if isinstance(data, dict) and data.get("meta", {}).get("status") == 200 and "response" in data:
             return _probe_result(True, status, t0, "OK")
         return _probe_result(False, status, t0, "Некорректный ответ")
-    except requests.exceptions.Timeout:
-        return _probe_result(False, None, t0, "Timeout")
     except Exception as e:
+        if _is_timeout_error(e):
+            return _probe_result(False, None, t0, "Timeout")
         return _probe_result(False, None, t0, type(e).__name__)
     finally:
         if close_sess:
@@ -661,7 +906,7 @@ def probe_ytm_song(
 
 
 def _fetch_playback_stream_url(
-    sess: requests.Session,
+    sess: Any,
     timeout: float = 4.0,
     visitor_data: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[int], str]:
@@ -730,9 +975,9 @@ def _fetch_playback_stream_url(
         if p_resp.status_code != 200:
             return None, p_resp.status_code, f"HTTP {p_resp.status_code} (player)"
         p_data = p_resp.json()
-    except requests.exceptions.Timeout:
-        return None, None, "Timeout"
     except Exception as e:
+        if _is_timeout_error(e):
+            return None, None, "Timeout"
         return None, None, type(e).__name__
 
     playability = p_data.get("playabilityStatus", {}) if isinstance(p_data, dict) else {}
@@ -754,7 +999,7 @@ def _fetch_playback_stream_url(
 def probe_ytm_videoplayback(
     proxy_url: Optional[str],
     timeout: float = 4.5,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
     visitor_data: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -783,9 +1028,9 @@ def probe_ytm_videoplayback(
         if pb_status in (200, 206) and len(pb_resp.content) > 0:
             return _probe_result(True, pb_status, t0, "OK", extra={"stream_url": stream_url})
         return _probe_result(False, pb_status, t0, f"HTTP {pb_status}")
-    except requests.exceptions.Timeout:
-        return _probe_result(False, None, t0, "Timeout")
     except Exception as e:
+        if _is_timeout_error(e):
+            return _probe_result(False, None, t0, "Timeout")
         return _probe_result(False, None, t0, type(e).__name__)
     finally:
         if close_sess:
@@ -797,7 +1042,7 @@ def probe_cdn_speed(
     sample_bytes: int = 524288,
     max_read_seconds: float = 1.8,
     timeout: float = 4.0,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
     stream_url: Optional[str] = None,
     visitor_data: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -865,9 +1110,9 @@ def probe_cdn_speed(
             )
         finally:
             resp.close()
-    except requests.exceptions.Timeout:
-        return _probe_result(False, None, t0, "Timeout", extra={"speed_kbps": 0})
     except Exception as e:
+        if _is_timeout_error(e):
+            return _probe_result(False, None, t0, "Timeout", extra={"speed_kbps": 0})
         return _probe_result(False, None, t0, type(e).__name__, extra={"speed_kbps": 0})
     finally:
         if close_sess:
@@ -888,7 +1133,7 @@ def run_node_deep_filters(
     filters: Dict[str, Any],
     stop_on_fail: bool = True,
     timeout: float = 4.2,
-    session: Optional[requests.Session] = None,
+    session: Optional[Any] = None,
     visitor_data: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
     """

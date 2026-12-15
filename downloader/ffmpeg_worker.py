@@ -21,6 +21,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -401,25 +402,71 @@ def get_worker_pool_size() -> int:
     return max(2, min(logical // 2, 6))
 
 
+WORKER_IDLE_TIMEOUT_SEC = 45.0
+
+
 class _FFmpegWorkerPool:
     """
     Thread-safe lazy pool of warm isolated _PersistentFFmpegWorker processes.
     - Spawns workers lazily on demand up to max_workers so idle/lightweight runs keep 1 worker.
     - Supports concurrent parallel FFmpeg calls (e.g. multi-core MP3 chunk encoding or playlist overlap).
+    - Automatically shuts down idle workers after WORKER_IDLE_TIMEOUT_SEC so background RAM drops to 0.
     """
 
-    def __init__(self, max_workers: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        max_workers: Optional[int] = None,
+        idle_timeout: float = WORKER_IDLE_TIMEOUT_SEC,
+    ) -> None:
         self._max_workers = max(1, int(max_workers or get_worker_pool_size()))
+        self._idle_timeout = max(0.0, float(idle_timeout))
         self._guard = threading.Lock()
         self._all_workers: List[_PersistentFFmpegWorker] = []
         self._idle: "queue.LifoQueue[_PersistentFFmpegWorker]" = queue.LifoQueue()
         self._closing = False
+        self._in_flight: int = 0
+        self._last_activity_mono: float = 0.0
+        self._idle_timer: Optional[threading.Timer] = None
+
+    def _cancel_idle_timer_locked(self) -> None:
+        t = self._idle_timer
+        self._idle_timer = None
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+
+    def _schedule_idle_reap_locked(self) -> None:
+        self._cancel_idle_timer_locked()
+        if self._idle_timeout <= 0.0 or self._closing or self._in_flight > 0 or not self._all_workers:
+            return
+        self._last_activity_mono = time.monotonic()
+
+        def _reap() -> None:
+            with self._guard:
+                self._idle_timer = None
+                if self._closing or self._in_flight > 0 or not self._all_workers:
+                    return
+                if (time.monotonic() - self._last_activity_mono) < (self._idle_timeout - 0.1):
+                    self._schedule_idle_reap_locked()
+                    return
+            self.shutdown()
+
+        t = threading.Timer(self._idle_timeout, _reap)
+        t.daemon = True
+        t.name = "FFmpegPoolIdleReaper"
+        self._idle_timer = t
+        t.start()
 
     @property
     def max_workers(self) -> int:
         return self._max_workers
 
     def _acquire(self) -> _PersistentFFmpegWorker:
+        with self._guard:
+            self._in_flight += 1
+            self._cancel_idle_timer_locked()
         try:
             return self._idle.get_nowait()
         except queue.Empty:
@@ -436,19 +483,23 @@ class _FFmpegWorkerPool:
 
     def _release(self, worker: _PersistentFFmpegWorker) -> None:
         with self._guard:
+            self._in_flight = max(0, self._in_flight - 1)
             if self._closing:
                 try:
                     worker.shutdown()
                 except Exception:
                     pass
                 return
-        self._idle.put(worker)
+            self._idle.put(worker)
+            if self._in_flight == 0:
+                self._schedule_idle_reap_locked()
 
     def prewarm(self, count: int = 1) -> bool:
         target = max(1, min(int(count), self._max_workers))
         to_warm: List[_PersistentFFmpegWorker] = []
         with self._guard:
             self._closing = False
+            self._cancel_idle_timer_locked()
             while len(self._all_workers) < target:
                 w = _PersistentFFmpegWorker()
                 self._all_workers.append(w)
@@ -456,26 +507,32 @@ class _FFmpegWorkerPool:
             to_warm = list(self._all_workers[:target])
 
         if len(to_warm) <= 1:
-            return all(w.prewarm() for w in to_warm)
+            ok = all(w.prewarm() for w in to_warm)
+        else:
+            results: List[bool] = [False] * len(to_warm)
 
-        results: List[bool] = [False] * len(to_warm)
+            def _warm_one(idx: int, worker: _PersistentFFmpegWorker) -> None:
+                results[idx] = worker.prewarm()
 
-        def _warm_one(idx: int, worker: _PersistentFFmpegWorker) -> None:
-            results[idx] = worker.prewarm()
+            threads = [
+                threading.Thread(target=_warm_one, args=(i, w), name=f"FFmpegWarm_{i}", daemon=True)
+                for i, w in enumerate(to_warm)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=12.0)
+            ok = all(results)
 
-        threads = [
-            threading.Thread(target=_warm_one, args=(i, w), name=f"FFmpegWarm_{i}", daemon=True)
-            for i, w in enumerate(to_warm)
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=12.0)
-        return all(results)
+        with self._guard:
+            if self._in_flight == 0 and self._all_workers:
+                self._schedule_idle_reap_locked()
+        return ok
 
     def shutdown(self) -> None:
         with self._guard:
             self._closing = True
+            self._cancel_idle_timer_locked()
             workers = list(self._all_workers)
             self._all_workers.clear()
         while True:

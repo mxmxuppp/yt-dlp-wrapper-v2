@@ -75,56 +75,85 @@ class TestCookieManager:
         assert captured_path is not None
         assert not os.path.exists(captured_path)
 
-    def test_cookhook_excludes_instagram_strictly(self):
+    def test_cookhook_excludes_instagram_and_evil_domains_and_keeps_session_zero(self):
         assert not any("instagram" in d for d in ALLOWED_DOMAINS)
         future = int(time.time()) + 86400
         raw_cookies = [
             {"domain": ".youtube.com", "path": "/", "secure": True, "expires": future, "name": "SAPISID", "value": "ok"},
             {"domain": ".google.com", "path": "/", "secure": True, "expires": future, "name": "SID", "value": "ok2"},
+            {"domain": ".google.com", "path": "/", "secure": True, "expires": -1, "name": "__Secure-1PSIDRTS", "value": "rts_tok"},
+            {"domain": ".evilgoogle.com", "path": "/", "secure": True, "expires": future, "name": "SID", "value": "spoof"},
             {"domain": ".instagram.com", "path": "/", "secure": True, "expires": future, "name": "sessionid", "value": "nope"},
             {"domain": ".facebook.com", "path": "/", "secure": True, "expires": future, "name": "c_user", "value": "nope2"},
         ]
         netscape, count = convert_to_netscape(raw_cookies)
-        assert count == 2
+        assert count == 3
         assert ".youtube.com" in netscape
         assert ".google.com" in netscape
+        assert "__Secure-1PSIDRTS" in netscape
+        assert "\t0\t__Secure-1PSIDRTS\trts_tok" in netscape
+        assert "evilgoogle.com" not in netscape.lower()
         assert "instagram" not in netscape.lower()
         assert "facebook" not in netscape.lower()
 
-    def test_cdp_arg_builder_places_flags_before_single_argument_and_strips_cleanly(self):
-        from pathlib import Path
-        from auth.cookhook import _build_patched_args, _strip_cdp_flags, _parse_cdp_flags, _split_reg_command
+    def test_dpapi_encryption_legacy_migration_and_error_preserves_valid_cookies(self, isolated_registry: RegistryStore):
+        from auth.cookie_manager import DPAPI_VALUE_NAME, LEGACY_VALUE_NAME, COOKIES_SECTION
+        from auth.cookhook import record_cookie_error
 
-        exe, orig_args = _split_reg_command(
-            r'"C:\Users\User\AppData\Local\imput\Helium\Application\chrome.exe" --single-argument %1'
-        )
-        assert exe.endswith("chrome.exe")
-        assert orig_args == "--single-argument %1"
+        future = int(time.time()) + 30 * 86400
+        netscape = _make_sample_netscape(future)
 
-        ud = Path(r"C:\Users\User\AppData\Local\imput\Helium\User Data Real")
-        patched = _build_patched_args(orig_args, port=9222, user_data_dir=ud)
-        assert patched.startswith('--remote-debugging-port=9222 --remote-allow-origins=* --user-data-dir="')
-        assert patched.endswith("--single-argument %1")
-        assert patched.index("--user-data-dir=") < patched.index("--single-argument")
+        # Simulate legacy plaintext zlib+b64 entry in registry
+        isolated_registry.set_compressed_text(COOKIES_SECTION, LEGACY_VALUE_NAME, netscape)
+        isolated_registry.set_str(COOKIES_SECTION, "Status", "ready")
 
-        is_p, port, has_ud = _parse_cdp_flags(patched)
-        assert is_p is True
-        assert port == 9222
-        assert has_ud is True
+        cm = CookieManager(store=isolated_registry)
+        assert cm.is_ready is True
+        assert cm.total_count == 5
+        # Must have transparently migrated to DPAPI and removed plaintext legacy key
+        assert isolated_registry.get_str(COOKIES_SECTION, DPAPI_VALUE_NAME, "").startswith("dpapi:")
+        assert isolated_registry.get_str(COOKIES_SECTION, LEGACY_VALUE_NAME, "") == ""
 
-        restored = _strip_cdp_flags(patched)
-        assert restored == "--single-argument %1"
+        # Transient refresh error MUST NOT wipe or invalidate existing working cookies
+        record_cookie_error("Браузер открыт", store=isolated_registry)
+        cm2 = CookieManager(store=isolated_registry)
+        assert cm2.is_ready is True
+        assert cm2.total_count == 5
+        assert cm2.metadata.get("last_error") == "Браузер открыт"
 
-        # Must preserve unrelated custom --user-data-dir flags
-        custom_args = '--user-data-dir="D:\\MyCustomProfile" --single-argument %1'
-        assert _strip_cdp_flags(custom_args) == custom_args
+    def test_safe_temp_copy_copies_only_cookies_without_junctions_and_honest_verify(self, tmp_path):
+        from auth.cookhook import _copy_chromium_cookies_to_temp, _is_reparse_point, verify_youtube_account
 
-    def test_reverse_cdp_junction_roundtrip_on_ntfs(self, isolated_registry: RegistryStore, tmp_path):
-        from auth.cookhook import (
-            ensure_reverse_cdp_junction,
-            revert_reverse_cdp_junction,
-            _is_reparse_point,
-        )
+        ud = tmp_path / "User Data"
+        prof = ud / "Default"
+        net = prof / "Network"
+        net.mkdir(parents=True)
+        (ud / "Local State").write_text('{"os_crypt":{}}', encoding="utf-8")
+        (net / "Cookies").write_bytes(b"SQLite format 3\x00test")
+        (prof / "HugeCache.bin").write_bytes(b"X" * 1024)
+
+        tmp_ud, prof_dir, err = _copy_chromium_cookies_to_temp(prof, "Default")
+        try:
+            assert err is None and tmp_ud is not None and prof_dir == "Default"
+            assert _is_reparse_point(tmp_ud / "Default") is False
+            assert (tmp_ud / "Local State").is_file()
+            assert (tmp_ud / "Default" / "Network" / "Cookies").read_bytes() == b"SQLite format 3\x00test"
+            assert not (tmp_ud / "Default" / "HugeCache.bin").exists()
+        finally:
+            if tmp_ud and tmp_ud.exists():
+                import shutil
+                shutil.rmtree(tmp_ud, ignore_errors=True)
+
+        # verify_youtube_account must NOT lie authenticated=True when network/proxy fails
+        future = int(time.time()) + 3600
+        acct = verify_youtube_account(_make_sample_netscape(future), timeout=0.5, proxy_url="http://127.0.0.1:1")
+        assert acct is not None
+        assert acct.authenticated is False
+        assert acct.extra_info.get("reason") == "network_error"
+
+    def test_legacy_reverse_cdp_junction_safe_revert_on_ntfs(self, isolated_registry: RegistryStore, tmp_path):
+        import _winapi
+        from auth.cookhook import revert_reverse_cdp_junction, _is_reparse_point, _strip_cdp_flags, _parse_cdp_flags
 
         browser_root = tmp_path / "Helium"
         fake_exe = browser_root / "Application" / "chrome.exe"
@@ -132,34 +161,13 @@ class TestCookieManager:
         fake_exe.write_bytes(b"")
 
         user_data = browser_root / "User Data"
-        marker = user_data / "Default" / "Cookies"
+        real_dir = browser_root / "User Data Real"
+        marker = real_dir / "Default" / "Cookies"
         marker.parent.mkdir(parents=True)
         marker.write_text("my-real-cookies-data", encoding="utf-8")
-
-        ok, real_dir, err, code = ensure_reverse_cdp_junction(
-            fake_exe,
-            store=isolated_registry,
-            user_data_override=user_data,
-            check_running=False,
-        )
-        assert ok is True, f"ensure failed: {err} ({code})"
-        assert real_dir == browser_root / "User Data Real"
-        assert real_dir.is_dir()
+        _winapi.CreateJunction(str(real_dir), str(user_data))
         assert _is_reparse_point(user_data) is True
-        assert (real_dir / "Default" / "Cookies").read_text(encoding="utf-8") == "my-real-cookies-data"
-        assert (user_data / "Default" / "Cookies").read_text(encoding="utf-8") == "my-real-cookies-data"
 
-        # Idempotent second call
-        ok2, real_dir2, _, _ = ensure_reverse_cdp_junction(
-            fake_exe,
-            store=isolated_registry,
-            user_data_override=user_data,
-            check_running=False,
-        )
-        assert ok2 is True
-        assert real_dir2 == real_dir
-
-        # Revert safely restores normal User Data directory with data intact
         rev_ok, rev_err = revert_reverse_cdp_junction(
             exe_path=fake_exe,
             user_data_override=user_data,
@@ -171,6 +179,11 @@ class TestCookieManager:
         assert user_data.is_dir()
         assert _is_reparse_point(user_data) is False
         assert (user_data / "Default" / "Cookies").read_text(encoding="utf-8") == "my-real-cookies-data"
+
+        # Strip legacy CDP flags cleanly while keeping unrelated user flags
+        legacy = '--remote-debugging-port=9222 --remote-allow-origins=* --user-data-dir="C:\\Chrome\\User Data Real" --single-argument %1'
+        assert _parse_cdp_flags(legacy) == (True, 9222, True)
+        assert _strip_cdp_flags(legacy) == "--single-argument %1"
 
 
 class TestProxyManagerCompressionAndBehavior:
@@ -1438,3 +1451,31 @@ proxies:
         picked = _select_diverse_candidates(pool, limit=6)
         assert len(picked) == 6
         assert len({n.country for n in picked}) == 3
+
+    def test_multilist_profile_migration_summary_and_duplicate(self, isolated_registry: RegistryStore):
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        # Legacy default profile starts as source_type="url" with subscription_url; editor reads it seamlessly
+        initial_text = pm.get_custom_proxies_text("default")
+        assert initial_text.startswith("http")
+
+        multi_raw = (
+            "https://example.com/sub1.txt\n"
+            "https://example.com/sub2.yaml\n"
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#DirectNode\n"
+        )
+        pm.set_custom_proxies_text(multi_raw, profile_id="default")
+        assert pm.get_profile("default").source_type == "custom"
+        assert pm.get_custom_proxies_text("default").splitlines() == [
+            "https://example.com/sub1.txt",
+            "https://example.com/sub2.yaml",
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#DirectNode",
+        ]
+
+        profs = pm.list_profiles()
+        assert profs[0]["sources_count"] == 3
+        assert "(+2)" in profs[0]["sources_preview"]
+
+        ok, err, dup = pm.duplicate_profile("default", new_name="Backup Multi")
+        assert ok and not err and dup is not None
+        assert pm.get_custom_proxies_text(dup.id) == pm.get_custom_proxies_text("default")
+

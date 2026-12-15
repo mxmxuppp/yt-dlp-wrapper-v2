@@ -11,14 +11,6 @@ import time
 import threading
 from typing import Optional, Dict, Any, List
 
-from core.paths import ensure_local_ytdlp_in_path
-ensure_local_ytdlp_in_path()
-
-import yt_dlp
-from downloader.ytdlp_hooks import install_ytdlp_runtime_hooks
-
-install_ytdlp_runtime_hooks()
-
 from .models import (
     MediaMetadata,
     StreamFormat,
@@ -36,6 +28,26 @@ from .session import (
     LoginRequiredError,
     ContentNotFoundError,
 )
+
+_YTDLP_INIT_LOCK = threading.Lock()
+_YTDLP_MOD: Any = None
+
+
+def _get_ytdlp() -> Any:
+    """Lazily imports yt_dlp and attaches embedded QuickJS/FFmpeg hooks on first fallback use."""
+    global _YTDLP_MOD
+    if _YTDLP_MOD is not None:
+        return _YTDLP_MOD
+    with _YTDLP_INIT_LOCK:
+        if _YTDLP_MOD is not None:
+            return _YTDLP_MOD
+        from core.paths import ensure_local_ytdlp_in_path
+        ensure_local_ytdlp_in_path()
+        import yt_dlp as _mod
+        from downloader.ytdlp_hooks import install_ytdlp_runtime_hooks
+        install_ytdlp_runtime_hooks()
+        _YTDLP_MOD = _mod
+        return _YTDLP_MOD
 
 
 class _SilentYtdlpLogger:
@@ -69,6 +81,7 @@ class YtdlpFallback:
             return max(1.5, min(4.0, rem * 0.45))
 
         t0 = time.time()
+        _get_ytdlp()
         try:
             from yt_dlp.utils._quickjs_embedded import is_available as _embedded_js_available
             embedded_js = _embedded_js_available()
@@ -170,6 +183,7 @@ class YtdlpFallback:
         if cancel_event and cancel_event.is_set():
             raise ScraperException("Запрос отменен")
 
+        yt_dlp = _get_ytdlp()
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)

@@ -11,6 +11,7 @@ Edge WebView2 window controller for yt-dlp-wrapper v2:
 from __future__ import annotations
 
 import os
+import gc
 import sys
 import ctypes
 import logging
@@ -22,10 +23,16 @@ os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
     "--disable-features=Translate,OptimizationHints,MediaRouter "
     "--disable-background-networking "
     "--disable-component-update "
+    "--disable-extensions "
+    "--disable-sync "
+    "--disable-spell-checking "
+    "--disable-crash-reporter "
     "--no-first-run "
     "--no-default-browser-check "
+    "--disable-gpu "
+    "--disable-gpu-compositing "
     "--renderer-process-limit=1 "
-    "--js-flags=--max-old-space-size=128 "
+    "--js-flags=--max-old-space-size=64 "
     "--enable-low-end-device-mode "
     "--disable-gpu-shader-disk-cache "
     "--disk-cache-size=1"
@@ -53,6 +60,7 @@ if sys.platform == "win32":
         pass
 
 from core.config import load_app_config, save_app_config
+from core.paths import get_ui_profile_dir, cleanup_orphaned_webview_tmp_dirs
 from daemon.pipe_ipc import UI_PIPE_NAME, PipeServer, try_show_existing_ui
 from system.windows_integration import APP_USER_MODEL_ID, get_icon_path
 from ui.daemon_client import DaemonClient
@@ -153,8 +161,100 @@ def bring_window_to_foreground(hwnd: int, animate_from_hidden: bool = True) -> N
         pass
 
 
+def _get_browser_form(window: Any) -> Any:
+    if sys.platform != "win32" or window is None:
+        return None
+    try:
+        return wf.BrowserView.instances.get(window.uid)
+    except Exception:
+        return None
+
+
+def suspend_webview(window: Any) -> bool:
+    """
+    Transitions hidden WebView2 into low-memory suspended state (CoreWebView2.TrySuspendAsync +
+    MemoryUsageTargetLevel.Low) on the WinForms UI thread so renderer/V8 release memory cleanly.
+    """
+    form = _get_browser_form(window)
+    if form is None:
+        return False
+    try:
+        import System
+        from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
+
+        def _do_suspend() -> None:
+            try:
+                wv = getattr(form, "webview", None)
+                core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+                if core is None:
+                    return
+                try:
+                    core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low
+                except Exception:
+                    pass
+                try:
+                    if not core.IsSuspended:
+                        core.TrySuspendAsync()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        if getattr(form, "InvokeRequired", False):
+            form.BeginInvoke(System.Action(_do_suspend))
+        else:
+            _do_suspend()
+        return True
+    except Exception:
+        return False
+
+
+def resume_webview(window: Any) -> bool:
+    """Resumes a suspended WebView2 instance synchronously on the WinForms UI thread before showing."""
+    form = _get_browser_form(window)
+    if form is None:
+        return False
+    try:
+        import System
+        from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
+
+        def _do_resume() -> None:
+            try:
+                wv = getattr(form, "webview", None)
+                core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+                if core is None:
+                    return
+                try:
+                    if core.IsSuspended:
+                        core.Resume()
+                except Exception:
+                    pass
+                try:
+                    core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        if getattr(form, "InvokeRequired", False):
+            form.Invoke(System.Action(_do_resume))
+        else:
+            _do_resume()
+        return True
+    except Exception:
+        return False
+
+
 def trim_process_memory() -> None:
-    """Calls EmptyWorkingSet on Python UI process and all child msedgewebview2.exe processes."""
+    """
+    Collects Python garbage and calls EmptyWorkingSet on the Python UI process and ALL
+    descendant msedgewebview2.exe processes (Browser + GPU/Renderer/Network/Storage/Crashpad),
+    while skipping unrelated child processes like a spawned pythonw.exe --daemon.
+    """
+    try:
+        gc.collect()
+    except Exception:
+        pass
     if sys.platform != "win32":
         return
     try:
@@ -183,19 +283,39 @@ def trim_process_memory() -> None:
                         ("dwFlags", ctypes.c_ulong),
                         ("szExeFile", ctypes.c_wchar * 260),
                     ]
+                children_by_parent: Dict[int, List[tuple[int, str]]] = {}
                 entry = PROCESSENTRY32W()
                 entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
                 if k32.Process32FirstW(h_snap, ctypes.byref(entry)):
                     while True:
-                        if entry.th32ParentProcessID == cur_pid:
-                            child_h = k32.OpenProcess(0x0100 | 0x0400, False, entry.th32ProcessID)
-                            if child_h:
-                                try:
-                                    psapi.EmptyWorkingSet(child_h)
-                                finally:
-                                    k32.CloseHandle(child_h)
+                        ppid = int(entry.th32ParentProcessID)
+                        pid = int(entry.th32ProcessID)
+                        exe = str(entry.szExeFile or "").lower()
+                        children_by_parent.setdefault(ppid, []).append((pid, exe))
                         if not k32.Process32NextW(h_snap, ctypes.byref(entry)):
                             break
+
+                # BFS over full WebView2 descendant tree (Browser -> Renderer/GPU/Network/Storage/Crashpad)
+                queue_pids: List[int] = [cur_pid]
+                visited: set[int] = {cur_pid}
+                target_pids: List[int] = []
+                while queue_pids:
+                    parent_id = queue_pids.pop(0)
+                    for child_pid, child_exe in children_by_parent.get(parent_id, ()):
+                        if child_pid in visited:
+                            continue
+                        visited.add(child_pid)
+                        if "webview2" in child_exe:
+                            target_pids.append(child_pid)
+                            queue_pids.append(child_pid)
+
+                for child_pid in target_pids:
+                    child_h = k32.OpenProcess(0x0100 | 0x0400, False, child_pid)
+                    if child_h:
+                        try:
+                            psapi.EmptyWorkingSet(child_h)
+                        finally:
+                            k32.CloseHandle(child_h)
             finally:
                 k32.CloseHandle(h_snap)
     except Exception:
@@ -345,8 +465,19 @@ def run_web_app(argv: Optional[List[str]] = None) -> None:
     ui_pipe_server.start()
 
     ico = get_icon_path()
+    ui_profile_dir = str(get_ui_profile_dir())
+    threading.Thread(
+        target=cleanup_orphaned_webview_tmp_dirs,
+        name="CleanupWebViewTmp",
+        daemon=True,
+    ).start()
     try:
-        webview.start(debug=False, private_mode=True, icon=str(ico) if ico else None)
+        webview.start(
+            debug=False,
+            private_mode=False,
+            storage_path=ui_profile_dir,
+            icon=str(ico) if ico else None,
+        )
     finally:
         ui_pipe_server.stop()
         os._exit(0)

@@ -668,12 +668,11 @@ def full_reset_and_cleanup(
     if restore_browser_shortcuts:
         try:
             from auth import cookhook
-            items = cookhook.scan_shortcuts(include_registry=True)
-            res = cookhook.patch_many_shortcuts(items, do_patch=False, store=reg)
-            restored_shortcuts = int(res.get("affected", 0))
-            cookhook.revert_all_cdp_junctions(store=reg, allow_close_browser=False)
+            res = cookhook.cleanup_legacy_cdp_artifacts(store=reg)
+            restored_shortcuts = int(res.get("reverted_shortcuts", 0)) + int(res.get("reverted_junctions", 0))
+            cookhook.logout_youtube_session(store=reg)
         except Exception as e:
-            logger.debug("Ошибка восстановления ярлыков браузеров при сбросе: %s", e)
+            logger.debug("Ошибка очистки хвостов CookHook при сбросе: %s", e)
 
     autostart_ok = True
     context_menu_ok = True

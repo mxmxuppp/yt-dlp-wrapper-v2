@@ -6,10 +6,12 @@ scraper/session.py
 маршрутизацией через локальный прокси sing-box (127.0.0.1:12211).
 """
 
-from typing import Optional, Dict, Any
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+from __future__ import annotations
+
+from typing import Optional, Dict, Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import requests
 
 
 class ScraperException(Exception):
@@ -51,12 +53,16 @@ def create_session(
     proxy_url: Optional[str] = None,
     timeout: float = 6.0,
     headers: Optional[Dict[str, str]] = None,
-) -> requests.Session:
+) -> "requests.Session":
     """
     Создает оптимизированную requests.Session:
     - Пул соединений для быстрого повторного использования TCP-рукопожатий
     - Настройка прокси при передаче proxy_url (например 'http://127.0.0.1:12211')
     """
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+
     session = requests.Session()
 
     if headers:
@@ -100,6 +106,8 @@ def request_json(
     Унифицированное выполнение HTTP-запроса с получением JSON-ответа
     и автоматической трансляцией статус-кодов в типизированные исключения.
     """
+    import requests
+
     close_sess = False
     if session is None:
         sess = create_session(proxy_url=proxy_url, timeout=timeout)
@@ -158,6 +166,8 @@ def request_text(
     """
     Унифицированное получение текстового ответа (HTML / Webpage).
     """
+    import requests
+
     close_sess = False
     if session is None:
         sess = create_session(proxy_url=proxy_url, timeout=timeout)

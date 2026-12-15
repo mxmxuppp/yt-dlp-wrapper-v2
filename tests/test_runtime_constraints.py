@@ -32,6 +32,7 @@ import network.sync_worker
 forbidden = [
     "webview", "clr", "pythonnet", "yt_dlp", "PIL", "mutagen",
     "tkinter", "_tkinter", "quickjs", "_quickjs", "downloader._ffmpeg",
+    "requests", "urllib3", "charset_normalizer", "sqlite3", "websocket", "network._libbox",
 ]
 loaded = [m for m in forbidden if m in sys.modules]
 print("LOADED_FORBIDDEN=" + ",".join(loaded))
@@ -201,3 +202,238 @@ print("ALL_EMBEDDED_OK")
         ]
         for name in forbidden_files:
             assert not (PROJECT_ROOT / name).exists(), f"Legacy file/dir found on disk: {name}"
+
+    def test_ui_bridge_lazy_imports(self):
+        """Importing WebBridge must NOT eagerly pull in yt_dlp, requests, PIL, mutagen, quickjs, or _libbox."""
+        code = r"""
+import sys
+from ui.bridge import WebBridge
+
+forbidden = [
+    "yt_dlp", "requests", "urllib3", "charset_normalizer",
+    "PIL", "mutagen", "quickjs", "_quickjs", "network._libbox",
+]
+loaded = [m for m in forbidden if m in sys.modules]
+print("UI_LOADED_FORBIDDEN=" + ",".join(loaded))
+assert not loaded, f"WebBridge eagerly imported heavy modules: {loaded}"
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "UI_LOADED_FORBIDDEN=" in proc.stdout
+
+    def test_clash_api_stdlib_client_roundtrip(self):
+        """Verifies pure-stdlib ClashApiClient keep-alive HTTP requests without requests/urllib3."""
+        import http.server
+        import json
+        import threading
+        from network.clash_client import ClashApiClient
+
+        selected = {}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def _send_json(self, code, obj):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/version":
+                    self._send_json(200, {"version": "1.0"})
+                elif self.path == "/proxies":
+                    self._send_json(200, {"proxies": {"GLOBAL": {"now": selected.get("GLOBAL", "NL-1")}}})
+                elif "/delay?" in self.path:
+                    self._send_json(200, {"delay": 42})
+                else:
+                    self._send_json(404, {})
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                data = json.loads(raw.decode("utf-8"))
+                sel = self.path.rsplit("/", 1)[-1]
+                selected[sel] = data.get("name")
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        client = ClashApiClient(api_port=port)
+        try:
+            assert client.is_alive() is True
+            assert client.get_current_proxy("GLOBAL") == "NL-1"
+            assert client.select_proxy("DE-2", selector="GLOBAL") is True
+            assert client.get_current_proxy("GLOBAL") == "DE-2"
+            assert client.ping_youtube("DE-2", timeout_ms=1000) == 42
+        finally:
+            client.close()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_probe_session_stdlib_roundtrip_without_requests(self):
+        """Verifies StdlibProbeSession handles GET/POST/JSON/gzip/403/streaming without importing requests."""
+        code = r"""
+import gzip, http.server, json, sys, threading
+from network.proxy_probe import create_probe_session
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+    def do_GET(self):
+        if self.path == "/gz":
+            raw = gzip.compress(json.dumps({"ok": True, "n": 7}).encode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path == "/denied":
+            body = b"forbidden"
+            self.send_response(403)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/stream":
+            body = b"A" * 40000
+            self.send_response(206)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(ln).decode("utf-8"))
+        out = json.dumps({"echo": payload}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+sess = create_probe_session(proxy_url=None)
+try:
+    r1 = sess.get(f"http://127.0.0.1:{port}/gz", timeout=3.0)
+    assert r1.status_code == 200 and r1.json() == {"ok": True, "n": 7}
+
+    r2 = sess.get(f"http://127.0.0.1:{port}/denied", timeout=3.0)
+    assert r2.status_code == 403 and r2.text == "forbidden"
+
+    r3 = sess.post(f"http://127.0.0.1:{port}/echo", json={"hello": "world"}, timeout=3.0)
+    assert r3.status_code == 200 and r3.json() == {"echo": {"hello": "world"}}
+
+    r4 = sess.get(f"http://127.0.0.1:{port}/stream", stream=True, timeout=(2.0, 2.0))
+    got = b"".join(r4.iter_content(chunk_size=8192))
+    assert r4.status_code == 206 and len(got) == 40000
+
+    assert "requests" not in sys.modules
+    assert "urllib3" not in sys.modules
+    assert "charset_normalizer" not in sys.modules
+    print("STDLIB_PROBE_OK")
+finally:
+    sess.close()
+    srv.shutdown()
+    srv.server_close()
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "STDLIB_PROBE_OK" in proc.stdout
+
+    def test_clipboard_cache_ttl_and_clear(self):
+        import time
+        from daemon.clipboard_engine import ClipboardEngine
+        from scraper.models import MediaMetadata, StreamFormat
+
+        meta = MediaMetadata(
+            id="dQw4w9WgXcQ",
+            title="Test",
+            webpage_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            formats=[StreamFormat(format_id="140", ext="m4a", has_video=False, has_audio=True, url="https://example.com/a")],
+        )
+        eng = ClipboardEngine(
+            scraper_fn=lambda url: meta,
+            max_cache_size=4,
+            cache_ttl_seconds=0.15,
+        )
+        eng._scrape_worker("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "dQw4w9WgXcQ", "youtube")
+        assert eng.get_metadata("dQw4w9WgXcQ") is meta
+        time.sleep(0.22)
+        assert eng.get_metadata("dQw4w9WgXcQ") is None
+
+        eng._scrape_worker("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "dQw4w9WgXcQ", "youtube")
+        assert eng.get_metadata("dQw4w9WgXcQ") is meta
+        eng.clear()
+        assert eng.get_metadata("dQw4w9WgXcQ") is None
+
+    def test_ffmpeg_worker_pool_idle_reaper(self):
+        import time
+        from downloader.ffmpeg_worker import _FFmpegWorkerPool
+
+        pool = _FFmpegWorkerPool(max_workers=1, idle_timeout=0.25)
+        try:
+            res = pool.run(["ffmpeg", "-version"], timeout=15.0)
+            assert res is not None and res[0] == 0
+            assert len(pool._all_workers) == 1
+            deadline = time.monotonic() + 2.5
+            while len(pool._all_workers) > 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert len(pool._all_workers) == 0
+        finally:
+            pool.shutdown()
+
+    def test_ui_bridge_idle_exit_timer_arm_and_cancel(self, isolated_registry):
+        import time
+        from ui.bridge import WebBridge
+        from ui.daemon_client import DaemonClient
+
+        bridge = WebBridge(
+            window=object(),
+            daemon_client=DaemonClient(pipe_name=r"\\.\pipe\yt_dlp_nonexistent_test"),
+            config={},
+        )
+        quit_called = []
+        bridge._idle_exit_seconds = 0.2
+        bridge.force_quit = lambda: quit_called.append(True)
+        try:
+            # Arm then cancel via show_and_activate -> must NOT exit
+            bridge._arm_idle_exit_timer()
+            bridge._cancel_idle_exit_timer()
+            time.sleep(0.3)
+            assert quit_called == []
+
+            # Arm and let expire while hidden & idle -> MUST trigger force_quit
+            bridge._arm_idle_exit_timer()
+            deadline = time.monotonic() + 1.5
+            while not quit_called and time.monotonic() < deadline:
+                time.sleep(0.03)
+            assert quit_called == [True]
+        finally:
+            bridge._cancel_idle_exit_timer()
+            bridge._pipeline.close()
+            bridge._downloader.shutdown()

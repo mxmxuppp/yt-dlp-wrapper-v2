@@ -13,6 +13,7 @@ Clean Python <-> JavaScript bridge for WebView2 TUI v2:
 from __future__ import annotations
 
 import os
+import gc
 import re
 import sys
 import time
@@ -116,6 +117,8 @@ class WebBridge:
         self._ytdlp_restart_pending = False
         self._hide_lock = threading.Lock()
         self._hide_seq: int = 0
+        self._idle_exit_timer: Optional[threading.Timer] = None
+        self._idle_exit_seconds: float = 20.0
 
         # Single reusable pipeline & downloader for UI lifetime
         self._pipeline = ScraperPipeline(
@@ -212,7 +215,87 @@ class WebBridge:
             })
         return out
 
-    # --- Window Lifecycle (SW_HIDE + EmptyWorkingSet on close; QUIT on tray exit) ---
+    # --- Window Lifecycle (SW_HIDE + Suspend + Idle-TTL auto-exit; QUIT on tray exit) ---
+
+    def _cancel_idle_exit_timer(self) -> None:
+        with self._hide_lock:
+            t = self._idle_exit_timer
+            self._idle_exit_timer = None
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+
+    def _is_window_currently_visible(self) -> bool:
+        if sys.platform == "win32" and self._hwnd:
+            try:
+                from ctypes import wintypes
+                u32 = ctypes.windll.user32
+                u32.IsWindowVisible.argtypes = [wintypes.HWND]
+                u32.IsWindowVisible.restype = wintypes.BOOL
+                return bool(u32.IsWindowVisible(wintypes.HWND(self._hwnd)))
+            except Exception:
+                pass
+        return False
+
+    def _is_scrape_active(self) -> bool:
+        with self._scrape_lock:
+            ev = self._active_scrape_cancel
+            return ev is not None and not ev.is_set()
+
+    def _arm_idle_exit_timer(self) -> None:
+        if self._window is None or self._is_force_exit or self._idle_exit_seconds <= 0:
+            return
+        self._cancel_idle_exit_timer()
+        with self._hide_lock:
+            self._hide_seq += 1
+            seq = self._hide_seq
+
+        def _on_idle_expired() -> None:
+            with self._hide_lock:
+                if seq != self._hide_seq or self._is_force_exit:
+                    return
+                self._idle_exit_timer = None
+            if self._is_window_currently_visible():
+                return
+            if self.is_download_active() or self._is_scrape_active():
+                # Re-arm check so UI exits cleanly once background download/scrape finishes
+                self._arm_idle_exit_timer()
+                return
+            self.force_quit()
+
+        timer = threading.Timer(self._idle_exit_seconds, _on_idle_expired)
+        timer.daemon = True
+        timer.name = "UIIdleExitTimer"
+        with self._hide_lock:
+            self._idle_exit_timer = timer
+        timer.start()
+
+    def _release_idle_memory(self) -> None:
+        """Releases cached scrape/download payloads, FFmpeg workers, and Python heap when hidden & idle."""
+        if self.is_download_active() or self._is_scrape_active():
+            return
+        with self._scrape_lock:
+            self._last_scrape_res = None
+            self._last_summary = None
+            self._last_clean_url = None
+        with self._download_lock:
+            if not self._is_downloading:
+                self._last_download_result = None
+        try:
+            if self._pipeline and hasattr(self._pipeline, "cache"):
+                self._pipeline.cache.clear()
+        except Exception:
+            pass
+        try:
+            self._downloader.shutdown()
+        except Exception:
+            pass
+        try:
+            gc.collect()
+        except Exception:
+            pass
 
     def _on_window_hidden(self) -> None:
         self._eval_js("window.onWindowHidden && window.onWindowHidden();")
@@ -220,12 +303,23 @@ class WebBridge:
             self._ytdlp_restart_pending = False
             threading.Thread(target=self.force_quit, name="UIYtdlpReloadExit", daemon=True).start()
             return
+        idle_now = (not self.is_download_active()) and (not self._is_scrape_active())
+        if idle_now:
+            self._release_idle_memory()
         if sys.platform == "win32":
             try:
-                from ui.window import trim_process_memory
+                from ui.window import suspend_webview, trim_process_memory
+                if idle_now and self._window is not None:
+                    suspend_webview(self._window)
                 trim_process_memory()
+                # Second pass after WebView2 TrySuspendAsync finishes dropping renderer pages
+                if idle_now and self._window is not None:
+                    t_trim = threading.Timer(0.45, trim_process_memory)
+                    t_trim.daemon = True
+                    t_trim.start()
             except Exception:
                 pass
+        self._arm_idle_exit_timer()
 
     def window_hide(self) -> None:
         self._height_animator.stop()
@@ -242,7 +336,7 @@ class WebBridge:
         if self._window:
             try:
                 self._window.hide()
-                self._eval_js("window.onWindowHidden && window.onWindowHidden();")
+                self._on_window_hidden()
             except Exception:
                 pass
 
@@ -256,6 +350,13 @@ class WebBridge:
         shift: bool = False,
     ) -> None:
         """Restores hidden window with smooth DWM fade-in & foreground focus."""
+        self._cancel_idle_exit_timer()
+        if sys.platform == "win32" and self._window is not None:
+            try:
+                from ui.window import resume_webview
+                resume_webview(self._window)
+            except Exception:
+                pass
         if sys.platform == "win32" and self._hwnd:
             try:
                 self._fade_animator.fade_show(self._hwnd, duration_s=0.16)
@@ -292,6 +393,7 @@ class WebBridge:
     def force_quit(self) -> None:
         """Cleanly terminates pipelines and closes WebView2 window."""
         self._is_force_exit = True
+        self._cancel_idle_exit_timer()
         self._height_animator.stop()
         self._fade_animator.cancel()
         self.cancel_scrape()
@@ -1084,21 +1186,22 @@ class WebBridge:
         resp = self._daemon_client.call("COOKIE_GET_STATE", timeout_ms=4000)
         return resp.get("data") if (resp and resp.get("status") == "ok") else {
             "youtube_status": "NONE",
-            "pinned_browser": "Не выбран (авто-поиск)",
+            "auth_source": "",
+            "auth_mode_label": "Не настроена",
+            "auto_refresh_label": "Ожидает входа",
+            "has_webview_session": False,
+            "pinned_browser": "Авто-поиск",
             "has_pinned": False,
-            "cdp_status": "Не активен",
+            "cdp_status": "Ожидает входа",
             "cdp_active": False,
             "total_cookies": 0,
             "youtube_cookies": 0,
             "session_date": "неизвестно",
+            "legacy_cleanup_needed": False,
             "is_ready": False,
         }
 
-    def start_cookie_extraction(self, allow_restart: bool = False) -> Dict[str, Any]:
-        resp = self._daemon_client.call("COOKIE_EXTRACT_START", allow_restart=bool(allow_restart), timeout_ms=3000)
-        if not resp or not resp.get("started"):
-            return {"success": False, "error": (resp or {}).get("error", "Не удалось запустить CookHook")}
-
+    def _start_cookhook_poller(self) -> None:
         def _poll_cookhook():
             offset = 0
             while not self._is_force_exit:
@@ -1119,7 +1222,43 @@ class WebBridge:
                     break
 
         threading.Thread(target=_poll_cookhook, daemon=True, name="UICookHookPoll").start()
+
+    def start_webview_youtube_login(self) -> Dict[str, Any]:
+        resp = self._daemon_client.call("COOKIE_WEBVIEW_LOGIN_START", timeout_ms=3000)
+        if not resp or not resp.get("started"):
+            return {"success": False, "error": (resp or {}).get("error", "Не удалось открыть окно входа YouTube")}
+        self._start_cookhook_poller()
         return {"success": True}
+
+    def start_cookie_extraction(self, allow_restart: bool = False, source_mode: str = "browser") -> Dict[str, Any]:
+        resp = self._daemon_client.call(
+            "COOKIE_EXTRACT_START",
+            allow_restart=bool(allow_restart),
+            source_mode=str(source_mode or "browser"),
+            timeout_ms=3000,
+        )
+        if not resp or not resp.get("started"):
+            return {"success": False, "error": (resp or {}).get("error", "Не удалось запустить сбор кук")}
+        self._start_cookhook_poller()
+        return {"success": True}
+
+    def logout_youtube_session(self) -> Dict[str, Any]:
+        resp = self._daemon_client.call("COOKIE_LOGOUT", timeout_ms=5000)
+        self.notify_status_update()
+        if resp and resp.get("status") == "ok":
+            return {"success": True, "state": resp.get("cookie_state")}
+        return {"success": False, "error": "Не удалось очистить сессию"}
+
+    def cleanup_legacy_cookie_artifacts(self) -> Dict[str, Any]:
+        resp = self._daemon_client.call(
+            "COOKIE_CLEANUP_LEGACY",
+            allow_uac=True,
+            scan_system=True,
+            timeout_ms=25000,
+        )
+        if resp and resp.get("status") == "ok":
+            return {"success": True, "result": resp.get("result"), "state": resp.get("cookie_state")}
+        return {"success": False, "error": "Ошибка очистки"}
 
     def get_browser_profiles(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         resp = self._daemon_client.call("COOKIE_GET_PROFILES", force_refresh=bool(force_refresh), timeout_ms=8000)
@@ -1149,49 +1288,8 @@ class WebBridge:
             }
         return {"success": False, "error": "Ошибка связи с демоном"}
 
-    def get_shortcuts(self) -> List[Dict[str, Any]]:
-        resp = self._daemon_client.call("COOKIE_GET_SHORTCUTS", timeout_ms=8000)
-        return resp.get("shortcuts", []) if (resp and resp.get("status") == "ok") else []
-
-    def patch_shortcut(self, path: str, do_patch: bool, allow_close_browser: bool = False) -> Dict[str, Any]:
-        resp = self._daemon_client.call(
-            "COOKIE_PATCH_SHORTCUT",
-            path=path,
-            do_patch=bool(do_patch),
-            allow_close_browser=bool(allow_close_browser),
-            timeout_ms=25000,
-        )
-        if resp and resp.get("status") == "ok":
-            return {
-                "success": bool(resp.get("ok")),
-                "shortcuts": resp.get("shortcuts"),
-                "error": resp.get("error") or "",
-                "error_code": resp.get("error_code") or "",
-                "browser_name": resp.get("browser_name") or "",
-            }
-        return {"success": False, "shortcuts": None, "error": "Нет ответа от демона", "error_code": "IPC_ERROR"}
-
-    def patch_all_shortcuts(self, do_patch: bool, allow_close_browser: bool = False) -> Dict[str, Any]:
-        resp = self._daemon_client.call(
-            "COOKIE_PATCH_ALL_SHORTCUTS",
-            do_patch=bool(do_patch),
-            allow_close_browser=bool(allow_close_browser),
-            timeout_ms=30000,
-        )
-        if resp and resp.get("status") == "ok":
-            return {
-                "success": bool(resp.get("ok", True)),
-                "affected": resp.get("affected", 0),
-                "failed": resp.get("failed", 0),
-                "error": resp.get("error") or "",
-                "error_code": resp.get("error_code") or "",
-                "running_browsers": resp.get("running_browsers") or [],
-                "shortcuts": resp.get("shortcuts"),
-            }
-        return {"success": False, "shortcuts": None, "error": "Нет ответа от демона", "error_code": "IPC_ERROR"}
-
     def get_account_info(self) -> Dict[str, Any]:
-        resp = self._daemon_client.call("COOKIE_GET_ACCOUNT_INFO", timeout_ms=6000)
+        resp = self._daemon_client.call("COOKIE_GET_ACCOUNT_INFO", timeout_ms=8000)
         if resp and resp.get("status") == "ok":
             return {"success": True, "info": resp.get("info")}
         return {"success": False, "error": "Не удалось получить данные аккаунта YouTube"}
@@ -1551,47 +1649,52 @@ class WebBridge:
             cancel_ev = threading.Event()
             self._active_scrape_cancel = cancel_ev
 
-        if self._proxy_adapter.is_syncing and not self._proxy_adapter.is_running:
-            return {"success": False, "scrape_id": my_id, "error": "Выполняется обновление пула прокси. Дождитесь завершения."}
+        try:
+            if self._proxy_adapter.is_syncing and not self._proxy_adapter.is_running:
+                return {"success": False, "scrape_id": my_id, "error": "Выполняется обновление пула прокси. Дождитесь завершения."}
 
-        scrape_res: Optional[ScrapeResult] = None
-        # 1. Try daemon clipboard RAM pre-scrape cache first (only accept rich formats)
-        cached_dict = self._daemon_client.get_metadata(f_res.clean_url)
-        if cached_dict:
-            try:
-                cached_meta = MediaMetadata.from_dict(cached_dict)
-                if cached_meta.has_rich_formats:
-                    scrape_res = ScrapeResult(success=True, data=cached_meta, cached=True)
-            except Exception:
-                scrape_res = None
+            scrape_res: Optional[ScrapeResult] = None
+            # 1. Try daemon clipboard RAM pre-scrape cache first (only accept rich formats)
+            cached_dict = self._daemon_client.get_metadata(f_res.clean_url)
+            if cached_dict:
+                try:
+                    cached_meta = MediaMetadata.from_dict(cached_dict)
+                    if cached_meta.has_rich_formats:
+                        scrape_res = ScrapeResult(success=True, data=cached_meta, cached=True)
+                except Exception:
+                    scrape_res = None
 
-        # 2. Live hedged scrape with honest cancel_event
-        if not scrape_res:
-            scrape_res = self._pipeline.scrape(f_res.clean_url, cancel_event=cancel_ev)
+            # 2. Live hedged scrape with honest cancel_event
+            if not scrape_res:
+                scrape_res = self._pipeline.scrape(f_res.clean_url, cancel_event=cancel_ev)
 
-        with self._scrape_lock:
-            if my_id != self._active_scrape_id or cancel_ev.is_set():
-                return {"success": False, "cancelled": True, "scrape_id": my_id, "error": "Скрапинг отменен"}
+            with self._scrape_lock:
+                if my_id != self._active_scrape_id or cancel_ev.is_set():
+                    return {"success": False, "cancelled": True, "scrape_id": my_id, "error": "Скрапинг отменен"}
 
-        if not scrape_res.success or not scrape_res.data:
-            return {"success": False, "scrape_id": my_id, "error": scrape_res.error or "Не удалось получить метаданные"}
+            if not scrape_res.success or not scrape_res.data:
+                return {"success": False, "scrape_id": my_id, "error": scrape_res.error or "Не удалось получить метаданные"}
 
-        summary = StreamParser.parse(scrape_res.data, config=self._config)
+            summary = StreamParser.parse(scrape_res.data, config=self._config)
 
-        with self._scrape_lock:
-            if my_id != self._active_scrape_id or cancel_ev.is_set():
-                return {"success": False, "cancelled": True, "scrape_id": my_id, "error": "Скрапинг отменен"}
-            self._last_scrape_res = scrape_res
-            self._last_summary = summary
-            self._last_clean_url = f_res.clean_url
+            with self._scrape_lock:
+                if my_id != self._active_scrape_id or cancel_ev.is_set():
+                    return {"success": False, "cancelled": True, "scrape_id": my_id, "error": "Скрапинг отменен"}
+                self._last_scrape_res = scrape_res
+                self._last_summary = summary
+                self._last_clean_url = f_res.clean_url
 
-        return {
-            "success": True,
-            "scrape_id": my_id,
-            "clean_url": f_res.clean_url,
-            "platform": f_res.platform,
-            "summary": summary.to_dict(),
-        }
+            return {
+                "success": True,
+                "scrape_id": my_id,
+                "clean_url": f_res.clean_url,
+                "platform": f_res.platform,
+                "summary": summary.to_dict(),
+            }
+        finally:
+            with self._scrape_lock:
+                if my_id == self._active_scrape_id and self._active_scrape_cancel is cancel_ev:
+                    self._active_scrape_cancel = None
 
     def cancel_scrape(self) -> Dict[str, Any]:
         with self._scrape_lock:
@@ -1873,6 +1976,9 @@ class WebBridge:
 
         if is_active:
             self._eval_js(f"window.onDownloadComplete && window.onDownloadComplete({json.dumps(result_payload, ensure_ascii=False)});")
+
+        if self._window is not None and not self._is_window_currently_visible() and not self.is_download_active():
+            self._arm_idle_exit_timer()
 
     def _download_thumbnail(
         self,

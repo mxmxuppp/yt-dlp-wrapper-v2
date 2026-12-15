@@ -202,4 +202,4 @@ class YtdlpSupervisor:
                     self.start_update(force=False)
             except Exception as e:
                 logger.debug("Ошибка цикла YtdlpSupervisor: %s", e)
-            self._stop_event.wait(60.0)
+            self._stop_event.wait(300.0)

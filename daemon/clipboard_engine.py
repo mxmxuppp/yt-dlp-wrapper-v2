@@ -263,17 +263,19 @@ class ClipboardEngine:
         direct_allowed_fn: Optional[Callable[[str], bool]] = None,
         scraper_fn: Optional[Callable[[str], Any]] = None,
         on_after_scrape: Optional[Callable[[], None]] = None,
-        max_cache_size: int = 30,
+        max_cache_size: int = 8,
+        cache_ttl_seconds: float = 300.0,
     ):
         self.proxy_fn = proxy_fn
         self.cookie_manager = cookie_manager
         self.direct_allowed_fn = direct_allowed_fn
         self.scraper_fn = scraper_fn
         self.on_after_scrape = on_after_scrape
-        self.max_cache_size = max_cache_size
+        self.max_cache_size = max(1, int(max_cache_size))
+        self.cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
 
         self.last_clipboard_text: str = ""
-        self._metadata_cache: Dict[str, MediaMetadata] = {}
+        self._metadata_cache: Dict[str, tuple[float, MediaMetadata]] = {}
         self._cache_keys_order: List[List[str]] = []
         self._active_scrapes: Set[str] = set()
         self._lock = threading.RLock()
@@ -282,18 +284,40 @@ class ClipboardEngine:
     def stop(self) -> None:
         self._enabled = False
 
+    def clear(self) -> None:
+        with self._lock:
+            self._metadata_cache.clear()
+            self._cache_keys_order.clear()
+
+    def _prune_expired_locked(self, now: Optional[float] = None) -> None:
+        if self.cache_ttl_seconds <= 0.0 or not self._metadata_cache:
+            return
+        cur = time.monotonic() if now is None else now
+        expired_keys = [k for k, (exp, _) in self._metadata_cache.items() if exp > 0.0 and cur > exp]
+        if not expired_keys:
+            return
+        exp_set = set(expired_keys)
+        for k in expired_keys:
+            self._metadata_cache.pop(k, None)
+        self._cache_keys_order = [
+            grp for grp in self._cache_keys_order
+            if any(k not in exp_set and k in self._metadata_cache for k in grp)
+        ]
+
     def get_metadata(self, url_or_id: str) -> Optional[MediaMetadata]:
         if not url_or_id:
             return None
         with self._lock:
-            if url_or_id in self._metadata_cache:
-                return self._metadata_cache[url_or_id]
+            self._prune_expired_locked()
+            entry = self._metadata_cache.get(url_or_id)
+            if entry is not None:
+                return entry[1]
             filt = filter_media_url(url_or_id)
             if filt.is_valid:
                 if filt.clean_url and filt.clean_url in self._metadata_cache:
-                    return self._metadata_cache[filt.clean_url]
+                    return self._metadata_cache[filt.clean_url][1]
                 if filt.media_id and filt.media_id in self._metadata_cache:
-                    return self._metadata_cache[filt.media_id]
+                    return self._metadata_cache[filt.media_id][1]
         return None
 
     def on_clipboard_event(self, text_override: Optional[str] = None) -> None:
@@ -317,6 +341,7 @@ class ClipboardEngine:
         platform = filt.platform or "youtube"
 
         with self._lock:
+            self._prune_expired_locked()
             if clean_url in self._metadata_cache or media_id in self._metadata_cache:
                 return
             if clean_url in self._active_scrapes:
@@ -369,9 +394,12 @@ class ClipboardEngine:
 
             if meta and meta.has_rich_formats:
                 with self._lock:
+                    now = time.monotonic()
+                    self._prune_expired_locked(now)
+                    expires_at = (now + self.cache_ttl_seconds) if self.cache_ttl_seconds > 0.0 else 0.0
                     keys = list(dict.fromkeys(k for k in (url, media_id, getattr(meta, "id", None)) if k))
                     for k in keys:
-                        self._metadata_cache[k] = meta
+                        self._metadata_cache[k] = (expires_at, meta)
                     self._cache_keys_order.append(keys)
                     while len(self._cache_keys_order) > self.max_cache_size:
                         old_keys = self._cache_keys_order.pop(0)
