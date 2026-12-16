@@ -111,11 +111,30 @@ class DownloaderLogger:
     def info(self, msg: str) -> None:
         self.debug_logs.append(msg)
 
+    _LOGGED_WARNING_MARKERS = (
+        "challenge",
+        "quickjs",
+        "only images",
+        "skipping",
+        "failed",
+        "error",
+        "sign in",
+        "bot",
+        "403",
+        "429",
+    )
+
     def warning(self, msg: str) -> None:
         self.warnings.append(msg)
+        if msg:
+            low = str(msg).lower()
+            if any(m in low for m in self._LOGGED_WARNING_MARKERS):
+                _log.warning("yt-dlp warning: %s", str(msg).splitlines()[0][:300])
 
     def error(self, msg: str) -> None:
         self.errors.append(msg)
+        if msg:
+            _log.warning("yt-dlp error: %s", str(msg).splitlines()[0][:300])
 
 
 class YtdlpDownloadEngine:
@@ -225,7 +244,7 @@ class YtdlpDownloadEngine:
                         err_low = str(pre_err).lower()
                         if any(k in err_low for k in ("postprocessing", "ffmpeg", "embed", "subtitle", "remux", "merge", "mutagen")):
                             raise
-                        _log.debug(
+                        _log.info(
                             "pre_extracted_info не сработал (%s: %s) — переход к extract_info",
                             type(pre_err).__name__,
                             pre_err,

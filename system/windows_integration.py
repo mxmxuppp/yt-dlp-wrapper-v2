@@ -355,6 +355,8 @@ _INSTALL_EXCLUDE_TOP = {
     "build",
     "tests",
     "launcher",
+    "telemetry_worker",
+    ".telemetry.env",
     "build_portable.py",
     "pytest.ini",
     "conftest.py",
@@ -459,6 +461,12 @@ def install_to_local_appdata(
             dist_launcher = dist_stage / "yt-dlp-wrapper.exe"
             if dist_launcher.is_file():
                 shutil.copy2(dist_launcher, stage / "yt-dlp-wrapper.exe")
+
+        if not (stage / "core" / "_rt.dll").is_file():
+            dist_rt_dll = dist_stage / "core" / "_rt.dll"
+            if dist_rt_dll.is_file():
+                (stage / "core").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dist_rt_dll, stage / "core" / "_rt.dll")
 
         # Never leave legacy .vbs launcher behind
         (stage / "yt-dlp-wrapper.vbs").unlink(missing_ok=True)

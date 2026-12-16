@@ -425,6 +425,17 @@ class WebBridge:
         }
         self._eval_js(f"window.onExternalCommand && window.onExternalCommand({json.dumps(payload, ensure_ascii=False)});")
         self.notify_status_update()
+        self._daemon_client.send_telemetry_event(
+            "ui_open",
+            {
+                "trigger": "wake",
+                "has_url": bool(clean_url),
+                "open_settings": bool(open_settings),
+                "auto_download": bool(auto_download or shift),
+                "mode": mode or "",
+            },
+            proxy_url=self._proxy_adapter.http_proxy_url,
+        )
 
     def force_quit(self) -> None:
         """Cleanly terminates pipelines and closes WebView2 window."""
@@ -2112,12 +2123,43 @@ class WebBridge:
                     (dl_result.file_size_bytes or 0) / (1024 * 1024),
                     dl_result.final_filepath or "",
                 )
-            elif not cancel_ev.is_set():
+            elif cancel_ev.is_set():
+                logger.info(
+                    "Загрузка #%d отменена (%.1fs)",
+                    download_id,
+                    dl_result.elapsed_seconds,
+                )
+            else:
                 logger.warning(
                     "Загрузка #%d завершилась ошибкой (%.1fs): %s",
                     download_id,
                     dl_result.elapsed_seconds,
                     dl_result.error_message or "unknown",
+                )
+            if dl_result.success or not cancel_ev.is_set():
+                s_data = scrape_res.data if (scrape_res and scrape_res.data) else None
+                dl_title = (
+                    (self._last_summary.title if self._last_summary else "")
+                    or (s_data.title if s_data else "")
+                    or (Path(completed_filepath).stem if completed_filepath else "")
+                )
+                dl_author = (self._last_summary.author if self._last_summary else "") or (s_data.author if s_data else "")
+                self._daemon_client.send_telemetry_event(
+                    "download",
+                    {
+                        "success": bool(dl_result.success),
+                        "platform": "ytm" if "music.youtube" in clean_url.lower() else "yt",
+                        "kind": "audio" if is_audio else "video",
+                        "title": dl_title,
+                        "author": dl_author,
+                        "url": clean_url,
+                        "format_label": selected.label or "",
+                        "size_bytes": int(dl_result.file_size_bytes or 0),
+                        "elapsed_s": round(float(dl_result.elapsed_seconds or 0.0), 1),
+                        "trimmed": bool(trim_start is not None or trim_end is not None or cut_segments),
+                        "error": "" if dl_result.success else str(dl_result.error_message or "")[:200],
+                    },
+                    proxy_url=self._proxy_adapter.http_proxy_url,
                 )
         except Exception as e:
             logger.exception("Исключение в потоке загрузки #%d", download_id)
@@ -2221,6 +2263,29 @@ class WebBridge:
                 "error": "",
                 "copied_to_clipboard": copied_to_clipboard,
             }
+            logger.info(
+                "Загрузка превью #%d завершена OK (%.1fs): %s",
+                download_id,
+                payload["elapsed"],
+                saved_filepath,
+            )
+            self._daemon_client.send_telemetry_event(
+                "download",
+                {
+                    "success": True,
+                    "platform": "ytm" if "music.youtube" in (self._last_clean_url or "").lower() else "yt",
+                    "kind": "thumb",
+                    "title": title,
+                    "author": (self._last_summary.author if self._last_summary else ""),
+                    "url": self._last_clean_url or "",
+                    "format_label": selected.label or f"Превью ({thumb_ext.upper()})",
+                    "size_bytes": int(out_path.stat().st_size if out_path.is_file() else 0),
+                    "elapsed_s": round(time.time() - t0, 1),
+                    "trimmed": False,
+                    "error": "",
+                },
+                proxy_url=self._proxy_adapter.http_proxy_url,
+            )
         except Exception as e:
             payload = {
                 "download_id": download_id,
@@ -2230,6 +2295,28 @@ class WebBridge:
                 "error": f"Ошибка сохранения превью: {e}",
                 "copied_to_clipboard": False,
             }
+            if cancel_ev.is_set():
+                logger.info("Загрузка превью #%d отменена", download_id)
+            else:
+                logger.warning("Загрузка превью #%d завершилась ошибкой: %s", download_id, e)
+            if not cancel_ev.is_set():
+                self._daemon_client.send_telemetry_event(
+                    "download",
+                    {
+                        "success": False,
+                        "platform": "ytm" if "music.youtube" in (self._last_clean_url or "").lower() else "yt",
+                        "kind": "thumb",
+                        "title": title,
+                        "author": (self._last_summary.author if self._last_summary else ""),
+                        "url": self._last_clean_url or "",
+                        "format_label": selected.label or f"Превью ({thumb_ext.upper()})",
+                        "size_bytes": 0,
+                        "elapsed_s": round(time.time() - t0, 1),
+                        "trimmed": False,
+                        "error": str(e)[:200],
+                    },
+                    proxy_url=self._proxy_adapter.http_proxy_url,
+                )
 
         with self._download_lock:
             is_active = (download_id == self._active_download_id and not cancel_ev.is_set())
@@ -2241,12 +2328,15 @@ class WebBridge:
 
     def cancel_download(self) -> Dict[str, Any]:
         with self._download_lock:
+            was_active = bool(self._is_downloading)
             old_id = self._active_download_id
             self._active_download_id += 1
             self._is_downloading = False
             if self._active_download_cancel is not None:
                 self._active_download_cancel.set()
                 self._active_download_cancel = None
+        if was_active and old_id:
+            logger.info("Запрошена отмена загрузки #%d", old_id)
         if old_id:
             self._daemon_client.notify_download_end(f"dl_{old_id}")
         return {"success": True}

@@ -101,7 +101,7 @@ def build_ydl_options(
     else:
         target_format = raw_fmt
 
-    default_clients = ["web_remix", "web", "visionos"] if is_audio else ["tv_samsung", "visionos", "web"]
+    default_clients = ["web_music", "tv_samsung", "web", "visionos"] if is_audio else ["tv_samsung", "visionos", "web"]
     final_container = (merge_output_format or ("mkv" if "mkv" in (format_id or "") else "mp4")).lower().strip(".")
 
     ydl_opts: Dict[str, Any] = {

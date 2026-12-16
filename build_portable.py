@@ -49,6 +49,8 @@ EXCLUDE_TOP = {
     "dist",
     "tests",
     "launcher",
+    "telemetry_worker",
+    ".telemetry.env",
     "build_portable.py",
     "conftest.py",
     "pytest.ini",
@@ -327,6 +329,123 @@ def build_native_wv2host(stage_dir: Path) -> Path:
     return out_dll
 
 
+def load_telemetry_build_config(env_file: Path | None = None) -> tuple[str, str]:
+    """Reads telemetry endpoint and token from environment variables or local .telemetry.env."""
+    ep = os.environ.get("YTDLP_TELEMETRY_URL", "").strip()
+    tok = os.environ.get("YTDLP_TELEMETRY_TOKEN", "").strip()
+    cfg_path = env_file if env_file is not None else (PROJECT_ROOT / ".telemetry.env")
+    if (not ep or not tok) and cfg_path.is_file():
+        for raw_line in cfg_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k in ("TELEMETRY_ENDPOINT", "YTDLP_TELEMETRY_URL") and not ep:
+                ep = v
+            elif k in ("TELEMETRY_TOKEN", "YTDLP_TELEMETRY_TOKEN") and not tok:
+                tok = v
+    return ep, tok
+
+
+def build_native_telemetry_dll(
+    stage_dir: Path,
+    *,
+    endpoint: str | None = None,
+    token: str | None = None,
+) -> Path | None:
+    """
+    Compiles a stripped native DLL (core/_rt.dll) embedding the XOR-obfuscated telemetry
+    endpoint and ingest token so no plaintext URL/token exists in Python files or git.
+    """
+    if endpoint is None or token is None:
+        env_ep, env_tok = load_telemetry_build_config()
+        if endpoint is None:
+            endpoint = env_ep
+        if token is None:
+            token = env_tok
+
+    ep_bytes = (endpoint or "").strip().encode("utf-8")
+    tok_bytes = (token or "").strip().encode("utf-8")
+    if not ep_bytes:
+        print("[4/6] Skipping core/_rt.dll (no .telemetry.env / YTDLP_TELEMETRY_URL configured)")
+        return None
+
+    gcc = shutil.which("gcc")
+    if not gcc:
+        raise RuntimeError("'gcc' (LLVM-MinGW / MinGW-w64) is required to build core/_rt.dll")
+
+    key = os.urandom(32)
+
+    def _encode_bytes(raw: bytes) -> str:
+        if not raw:
+            return "0x00"
+        encoded = [
+            f"0x{(b ^ (key[i & 31] ^ ((i * 73 + 19) & 0xFF))):02x}"
+            for i, b in enumerate(raw)
+        ]
+        encoded.append("0x00")
+        return ", ".join(encoded)
+
+    key_c = ", ".join(f"0x{b:02x}" for b in key)
+    c_src = (
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n\n"
+        f"static const uint8_t K[32] = {{ {key_c} }};\n"
+        f"static const uint8_t A[] = {{ {_encode_bytes(ep_bytes)} }};\n"
+        f"static const size_t A_LEN = {len(ep_bytes)}u;\n"
+        f"static const uint8_t B[] = {{ {_encode_bytes(tok_bytes)} }};\n"
+        f"static const size_t B_LEN = {len(tok_bytes)}u;\n\n"
+        "static int decode_buf(const uint8_t *src, size_t len, char *out, int cap) {\n"
+        "    if (!out || cap <= 0) return (int)len;\n"
+        "    if ((size_t)cap <= len) return -1;\n"
+        "    for (size_t i = 0; i < len; ++i) {\n"
+        "        uint8_t mask = (uint8_t)(K[i & 31u] ^ (uint8_t)((i * 73u + 19u) & 0xFFu));\n"
+        "        out[i] = (char)(src[i] ^ mask);\n"
+        "    }\n"
+        "    out[len] = '\\0';\n"
+        "    return (int)len;\n"
+        "}\n\n"
+        "__declspec(dllexport) int rt_cfg_a(char *out, int cap) {\n"
+        "    return decode_buf(A, A_LEN, out, cap);\n"
+        "}\n\n"
+        "__declspec(dllexport) int rt_cfg_b(char *out, int cap) {\n"
+        "    return decode_buf(B, B_LEN, out, cap);\n"
+        "}\n"
+    )
+
+    out_dll = stage_dir / "core" / "_rt.dll"
+    out_dll.parent.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_c = CACHE_DIR / f"_rt_{os.getpid()}.c"
+
+    print(f"[4/6] Compiling native telemetry config DLL {out_dll.relative_to(stage_dir)} ...")
+    try:
+        tmp_c.write_text(c_src, encoding="utf-8")
+        cc_cmd = [
+            gcc,
+            "-shared",
+            "-O2",
+            "-s",
+            "-Wall",
+            "-Wextra",
+            str(tmp_c),
+            "-o",
+            str(out_dll),
+        ]
+        res = subprocess.run(cc_cmd, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"gcc failed building core/_rt.dll with exit code {res.returncode}")
+    finally:
+        try:
+            tmp_c.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    return out_dll
+
+
 def precompile_stage_bytecode(stage_dir: Path) -> None:
     """Precompiles .pyc files with the embedded Python runtime so first cold start skips compilation."""
     py_exe = stage_dir / "runtime" / "python.exe"
@@ -366,6 +485,7 @@ def copy_project_files() -> None:
 
     build_native_launcher(STAGE_DIR)
     build_native_wv2host(STAGE_DIR)
+    build_native_telemetry_dll(STAGE_DIR)
     precompile_stage_bytecode(STAGE_DIR)
 
     readme = (
@@ -401,6 +521,25 @@ def verify_stage(stage_dir: Path) -> None:
 
     if (stage_dir / "yt-dlp-wrapper.vbs").exists():
         raise RuntimeError("Build verification failed: legacy yt-dlp-wrapper.vbs must not be packaged")
+    if (stage_dir / ".telemetry.env").exists():
+        raise RuntimeError("Build verification failed: .telemetry.env must never be packaged")
+
+    rt_dll = stage_dir / "core" / "_rt.dll"
+    if rt_dll.is_file():
+        rt_imports = _read_pe_imports(rt_dll)
+        allowed_rt = {"kernel32.dll", "msvcrt.dll", "ucrtbase.dll"}
+        bad_rt = [
+            dll for dll in rt_imports
+            if dll not in allowed_rt and not dll.startswith("api-ms-win-crt-")
+        ]
+        if bad_rt:
+            raise RuntimeError(f"core/_rt.dll links unexpected non-system DLLs: {bad_rt}")
+        raw_dll_bytes = rt_dll.read_bytes()
+        ep_val, tok_val = load_telemetry_build_config()
+        if ep_val and ep_val.encode("utf-8") in raw_dll_bytes:
+            raise RuntimeError("Build verification failed: plaintext endpoint leaked into core/_rt.dll")
+        if tok_val and len(tok_val) >= 6 and tok_val.encode("utf-8") in raw_dll_bytes:
+            raise RuntimeError("Build verification failed: plaintext token leaked into core/_rt.dll")
 
     exe_imports = _read_pe_imports(stage_dir / "yt-dlp-wrapper.exe")
     allowed_exact = {"kernel32.dll", "user32.dll", "msvcrt.dll", "ucrtbase.dll"}

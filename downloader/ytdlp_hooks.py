@@ -31,7 +31,10 @@ _HOOKS_LOCK = threading.RLock()
 _QJS_ENGINE = None
 _QJS_ERROR: Optional[str] = None
 _QJS_VERSION = "0.17.0"
-_QJS_STACK_SIZE = 8 * 1024 * 1024
+# OS thread stack must stay safely above QuickJS max stack (~4 MB headroom)
+# so runaway JS recursion raises a catchable RangeError instead of OS stack overflow.
+_QJS_STACK_SIZE = 16 * 1024 * 1024
+_QJS_MAX_STACK_SIZE = 12 * 1024 * 1024
 _QJS_MEMORY_LIMIT = 256 * 1024 * 1024
 _QJS_TIME_LIMIT = 20
 _QJS_PRELUDE = (
@@ -108,7 +111,7 @@ def quickjs_run_js_script(source: str) -> str:
             ctx.set_memory_limit(_QJS_MEMORY_LIMIT)
             ctx.set_time_limit(_QJS_TIME_LIMIT)
             try:
-                ctx.set_max_stack_size(1024 * 1024)
+                ctx.set_max_stack_size(_QJS_MAX_STACK_SIZE)
             except Exception:
                 pass
             result["value"] = ctx.eval(code)

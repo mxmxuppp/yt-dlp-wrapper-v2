@@ -104,7 +104,7 @@ class YtdlpFallback:
         use_flat = bool(extract_flat or is_playlist_url)
         # InnerTube already tried VISIONOS right before yt-dlp fallback; focus on complementary clients
         # so yt-dlp finishes inside the phase budget over slower proxies.
-        fallback_clients = ["web_remix", "tv_samsung", "web"] if is_music_url else ["tv_samsung", "web_embedded", "web"]
+        fallback_clients = ["web_music", "tv_samsung", "web"] if is_music_url else ["tv_samsung", "web_embedded", "web"]
 
         ydl_opts: Dict[str, Any] = {
             "quiet": True,

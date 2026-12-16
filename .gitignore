@@ -30,3 +30,8 @@ proxy.txt
 working_proxies.json
 shortcuts_backup.json
 pechenki/
+
+# Local telemetry secrets, worker config, & build-generated native config DLL (never commit)
+.telemetry.env
+telemetry_worker/
+core/_rt.dll

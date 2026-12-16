@@ -158,9 +158,11 @@ class Downloader:
                 task_id=task_id,
             )
         except InsufficientDiskSpaceError as e:
+            logger.error("Загрузка [%s] прервана (недостаточно места): %s", task_id, e)
             tracker.emit(DownloadProgress(status=DownloadStatus.ERROR, step_description=str(e)))
             return DownloadResult(success=False, error_message=str(e), elapsed_seconds=round(time.time() - t0, 1))
         except Exception as e:
+            logger.error("Загрузка [%s] прервана (ошибка хранилища): %s", task_id, e)
             tracker.emit(DownloadProgress(status=DownloadStatus.ERROR, step_description=f"Ошибка хранилища: {e}"))
             return DownloadResult(success=False, error_message=f"Ошибка хранилища: {e}", elapsed_seconds=round(time.time() - t0, 1))
 
@@ -277,6 +279,17 @@ class Downloader:
             elif isinstance(metadata, dict) and "formats" in metadata:
                 pre_extracted_dict = metadata
 
+            logger.info(
+                "Загрузка [%s]: service=%s audio=%s fmt=%s route=%s cookies=%s pre_extracted=%s",
+                task_id,
+                service_name,
+                audio_only,
+                ydl_opts.get("format"),
+                f"proxy({active_node_tag or initial_proxy})" if initial_proxy else "direct",
+                bool(active_cookies_cm),
+                pre_extracted_dict is not None,
+            )
+
             # Fast RAM-first streaming / multi-core audio pipeline (falls back to yt-dlp cleanly)
             if (
                 audio_only
@@ -329,6 +342,13 @@ class Downloader:
                     final_p, total_sz, ram_info = ram_res
                     elapsed_raw = max(0.2, time.time() - t0)
                     elapsed = round(elapsed_raw, 1)
+                    logger.info(
+                        "Загрузка [%s] завершена через RAM-пайплайн OK (%.1fs, %.2f MB): %s",
+                        task_id,
+                        elapsed,
+                        total_sz / (1024 * 1024),
+                        final_p.name,
+                    )
                     if initial_proxy and total_sz >= 64 * 1024:
                         sp_kbps = max(1, min(2_000_000, int((total_sz / 1024.0) / elapsed_raw)))
                         self._report_proxy_feedback(pm, active_node_tag, speed_kbps=sp_kbps, ok=True)
@@ -350,6 +370,7 @@ class Downloader:
                         warnings=[],
                         metadata=ram_info,
                     )
+                logger.info("Загрузка [%s]: RAM-пайплайн не подошёл, переход к yt-dlp", task_id)
 
             def _execute_with_opts(opts_to_run: Dict[str, Any], use_pre_extracted: bool = True):
                 info_to_pass = pre_extracted_dict if use_pre_extracted else None
@@ -391,7 +412,7 @@ class Downloader:
             )
             format_idx = 0
             client_ladder = [
-                ["web_remix", "web", "visionos"] if (audio_only or "music.youtube" in target_low) else ["tv_samsung", "visionos", "web"],
+                ["web_music", "tv_samsung", "web", "visionos"] if (audio_only or "music.youtube" in target_low) else ["tv_samsung", "visionos", "web"],
                 ["visionos", "tv_samsung"],
                 ["web_embedded", "web"],
                 ["web"],
@@ -412,6 +433,18 @@ class Downloader:
                 if isinstance(current_opts.get("range_cut_applied_files"), set):
                     current_opts["range_cut_applied_files"].clear()
                 dl_attempt_t0 = time.time()
+                cur_clients = (current_opts.get("extractor_args") or {}).get("youtube", {}).get("player_client")
+                logger.info(
+                    "Попытка [%d/%d] [%s]: fmt=%s route=%s clients=%s cookies=%s pre_extracted=%s",
+                    attempt,
+                    max_attempts,
+                    task_id,
+                    current_opts.get("format"),
+                    f"proxy({active_node_tag or current_opts.get('proxy')})" if current_opts.get("proxy") else "direct",
+                    cur_clients or "default",
+                    bool(active_cookies_cm),
+                    attempt == 1 and pre_extracted_dict is not None,
+                )
                 try:
                     info, warnings = _execute_with_opts(current_opts, use_pre_extracted=(attempt == 1))
                     last_err = None
@@ -423,6 +456,14 @@ class Downloader:
                         raise DownloadCancelledError("Загрузка отменена") from err
                     last_err = err
                     err_msg = str(err).lower()
+                    first_line = str(err).splitlines()[0] if str(err) else type(err).__name__
+                    logger.warning(
+                        "Ошибка попытки [%d/%d] [%s]: %s",
+                        attempt,
+                        max_attempts,
+                        task_id,
+                        first_line[:300],
+                    )
                     if attempt == max_attempts:
                         if current_opts.get("proxy"):
                             self._report_proxy_feedback(pm, active_node_tag, ok=False, error_kind=err_msg[:80])
@@ -431,8 +472,6 @@ class Downloader:
                     if any(k in err_msg for k in ("postprocessing:", "ffmpeg worker")):
                         break
 
-                    first_line = str(err).splitlines()[0] if str(err) else type(err).__name__
-                    logger.warning("Повтор загрузки [%d/%d]: %s", attempt, max_attempts, first_line[:240])
                     ui_err = (
                         "Сбой HTTP-загрузчика yt-dlp (смена прокси)"
                         if "cannot access local variable" in err_msg
@@ -450,12 +489,14 @@ class Downloader:
                         active_node_tag = getattr(pm, "current_node_tag", None) if pm else active_node_tag
                         if active_node_tag:
                             tried_tags.add(active_node_tag)
+                        logger.info("Эскалация [%s]: переключение direct -> proxy (%s)", task_id, active_node_tag or fallback_proxy)
                         continue
 
                     if not cookies_stripped and any(k in err_msg for k in ("no longer valid", "confirm your age", "bot", "sign in", "cookie")):
                         active_cookies_cm = None
                         current_opts.pop("cookiefile", None)
                         cookies_stripped = True
+                        logger.info("Эскалация [%s]: отключение кук", task_id)
                         if c_event.wait(0.4):
                             raise DownloadCancelledError("Загрузка отменена")
                         continue
@@ -467,6 +508,7 @@ class Downloader:
                             client_idx += 1
                             client_steps_on_ip += 1
                             current_opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = list(client_ladder[client_idx])
+                            logger.info("Эскалация [%s]: смена player_client -> %s", task_id, client_ladder[client_idx])
                             if c_event.wait(0.35):
                                 raise DownloadCancelledError("Загрузка отменена")
                             continue
@@ -486,6 +528,7 @@ class Downloader:
                                 current_opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = list(client_ladder[0])
                                 current_opts["retries"] = 10
                                 current_opts["socket_timeout"] = 15.0
+                                logger.info("Эскалация [%s]: ротация прокси (403) -> %s", task_id, new_tag)
                                 if c_event.wait(0.35):
                                     raise DownloadCancelledError("Загрузка отменена")
                                 continue
@@ -493,6 +536,7 @@ class Downloader:
                         if (client_idx + 1) < len(client_ladder):
                             client_idx += 1
                             current_opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = list(client_ladder[client_idx])
+                            logger.info("Эскалация [%s]: смена player_client -> %s", task_id, client_ladder[client_idx])
                             if c_event.wait(0.35):
                                 raise DownloadCancelledError("Загрузка отменена")
                             continue
@@ -501,6 +545,7 @@ class Downloader:
                         format_idx += 1
                         if format_idx < len(fallback_formats):
                             current_opts["format"] = fallback_formats[format_idx]
+                            logger.info("Эскалация [%s]: смена формата -> %s", task_id, fallback_formats[format_idx])
                             if c_event.wait(0.4):
                                 raise DownloadCancelledError("Загрузка отменена")
                             continue
@@ -518,6 +563,7 @@ class Downloader:
                             client_steps_on_ip = 0
                             current_opts["retries"] = 10
                             current_opts["socket_timeout"] = 15.0
+                            logger.info("Эскалация [%s]: ротация прокси -> %s", task_id, new_tag)
                             if c_event.wait(0.35):
                                 raise DownloadCancelledError("Загрузка отменена")
                             continue
@@ -525,6 +571,7 @@ class Downloader:
                     current_opts["concurrent_fragment_downloads"] = 1
                     current_opts["socket_timeout"] = 15.0
                     current_opts["fragment_retries"] = 10
+                    logger.info("Эскалация [%s]: повтор в 1 поток (socket_timeout=15s)", task_id)
                     if c_event.wait(0.4):
                         raise DownloadCancelledError("Загрузка отменена")
 
@@ -604,6 +651,14 @@ class Downloader:
                 elapsed_seconds=elapsed,
             ))
 
+            logger.info(
+                "Загрузка [%s] завершена OK (%.1fs, %.2f MB): %s",
+                task_id,
+                elapsed,
+                total_sz / (1024 * 1024),
+                disp_name,
+            )
+
             return DownloadResult(
                 success=True,
                 final_filepath=final_path,
@@ -616,6 +671,7 @@ class Downloader:
 
         except DownloadCancelledError:
             elapsed = round(time.time() - t0, 1)
+            logger.info("Загрузка [%s] отменена (%.1fs)", task_id, elapsed)
             tracker.emit(DownloadProgress(status=DownloadStatus.CANCELLED, step_description="Отменено", elapsed_seconds=elapsed))
             return DownloadResult(success=False, error_message="Загрузка отменена пользователем", elapsed_seconds=elapsed)
         except Exception as e:
@@ -623,6 +679,7 @@ class Downloader:
             err_details = str(e)
             if dl_logger.errors:
                 err_details += " | " + " | ".join(dl_logger.errors[-4:])
+            logger.error("Загрузка [%s] завершена с ОШИБКОЙ (%.1fs): %s", task_id, elapsed, err_details[:600])
             tracker.emit(DownloadProgress(status=DownloadStatus.ERROR, step_description=err_details, elapsed_seconds=elapsed))
             return DownloadResult(success=False, error_message=err_details, elapsed_seconds=elapsed, warnings=dl_logger.warnings)
         finally:

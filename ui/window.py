@@ -348,6 +348,17 @@ def run_web_app(argv: Optional[List[str]] = None, *, skip_ipc_wake: bool = False
                 bring_window_to_foreground(window.hwnd, animate_from_hidden=False)
         except Exception:
             pass
+        daemon_client.send_telemetry_event(
+            "ui_open",
+            {
+                "trigger": "cold",
+                "has_url": bool(parsed["url"]),
+                "open_settings": bool(parsed["open_settings"]),
+                "auto_download": bool(parsed["auto_download"]),
+                "mode": parsed["mode"] or "",
+            },
+            proxy_url=bridge._proxy_adapter.http_proxy_url,
+        )
         threading.Timer(1.5, trim_process_memory).start()
 
     def on_webview_ready(_bpid: int, hr: int) -> None:

@@ -24,6 +24,7 @@ from typing import Optional, Dict, Any, List, Set
 
 from core.paths import get_project_root
 from core.registry_store import RegistryStore, get_registry_store
+from core.telemetry import send_event_async, track_daily_heartbeat_if_due, track_daemon_start
 from daemon.pipe_ipc import (
     DAEMON_PIPE_NAME,
     UI_PIPE_NAME,
@@ -56,6 +57,7 @@ _PASSIVE_IPC_CMDS = frozenset({
     "COOKIE_EXTRACT_STATUS",
     "YTDLP_UPDATE_STATUS",
     "APP_UPDATE_STATUS",
+    "TELEMETRY_EVENT",
 })
 
 
@@ -149,6 +151,7 @@ class AppDaemon:
         self._cached_profiles: List[Any] = []
         self._cached_profiles_ts: float = 0.0
         self._cached_shortcuts: List[Any] = []
+        self._telemetry_timer: Optional[threading.Timer] = None
 
         self.pipe_server = PipeServer(
             pipe_name=self.pipe_name,
@@ -219,8 +222,35 @@ class AppDaemon:
             self._stop_event.clear()
             self._is_running = True
             logger.info("Resident Daemon v2 запущен (pipe=%s).", self.pipe_name)
+            track_daemon_start(proxy_fn=self._get_scraper_proxy_url, store=self.store)
+            self._schedule_telemetry_heartbeat()
             trim_current_process_memory()
             return True
+
+    def _schedule_telemetry_heartbeat(self, interval_seconds: float = 6 * 3600.0) -> None:
+        with self._lock:
+            if self._telemetry_timer is not None:
+                try:
+                    self._telemetry_timer.cancel()
+                except Exception:
+                    pass
+                self._telemetry_timer = None
+            if not self._is_running:
+                return
+            t = threading.Timer(interval_seconds, self._on_telemetry_heartbeat_tick)
+            t.name = "TelemetryHeartbeatTimer"
+            t.daemon = True
+            self._telemetry_timer = t
+            t.start()
+
+    def _on_telemetry_heartbeat_tick(self) -> None:
+        if not self._is_running:
+            return
+        try:
+            track_daily_heartbeat_if_due(proxy_fn=self._get_scraper_proxy_url, store=self.store)
+        finally:
+            if self._is_running:
+                self._schedule_telemetry_heartbeat()
 
     def stop(self) -> None:
         with self._lock:
@@ -230,6 +260,13 @@ class AppDaemon:
             self._is_running = False
 
         logger.info("Остановка Resident Daemon v2...")
+        with self._lock:
+            if self._telemetry_timer is not None:
+                try:
+                    self._telemetry_timer.cancel()
+                except Exception:
+                    pass
+                self._telemetry_timer = None
         try:
             send_quit_to_ui(pipe_name=self.ui_pipe_name)
         except Exception:
@@ -414,6 +451,8 @@ class AppDaemon:
             tid = str(req.get("task_id") or time.time())
             with self._lock:
                 self._active_downloads.add(tid)
+                active_cnt = len(self._active_downloads)
+            logger.info("UI загрузка старт: %s (active=%d)", tid, active_cnt)
             return {"status": "ok"}
 
         if cmd == "DOWNLOAD_END":
@@ -421,8 +460,15 @@ class AppDaemon:
             filepath = str(req.get("filepath") or "").strip()
             with self._lock:
                 self._active_downloads.discard(tid)
+                active_cnt = len(self._active_downloads)
                 if filepath:
                     self._last_downloaded_file = filepath
+            logger.info(
+                "UI загрузка завершена: %s (active=%d, file=%s)",
+                tid,
+                active_cnt,
+                Path(filepath).name if filepath else "-",
+            )
             if filepath:
                 try:
                     self.store.set_str("Settings", "LastDownloadedFile", filepath)
@@ -434,6 +480,18 @@ class AppDaemon:
             path = self.get_last_download_path()
             ok = self.copy_last_download_from_tray() if path else False
             return {"status": "ok", "ok": ok, "filepath": path or ""}
+
+        if cmd == "TELEMETRY_EVENT":
+            ev_name = str(req.get("event") or "").strip()
+            ev_data = req.get("data") if isinstance(req.get("data"), dict) else None
+            if ev_name:
+                send_event_async(
+                    ev_name,
+                    data=ev_data,
+                    proxy_fn=self._get_scraper_proxy_url,
+                    store=self.store,
+                )
+            return {"status": "ok"}
 
         # --- Proxy RPCs (Dual-Lane + Multi-Profile) ---
         if cmd == "PROXY_GET_STATE":

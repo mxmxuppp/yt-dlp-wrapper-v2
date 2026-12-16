@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 import hashlib
+import threading
 import contextlib
 import subprocess
 from pathlib import Path
@@ -90,6 +91,42 @@ class DaemonClient:
         if filepath:
             payload["filepath"] = str(filepath)
         self.call("DOWNLOAD_END", timeout_ms=500, **payload)
+
+    def send_telemetry_event(
+        self,
+        event: str,
+        data: Optional[Dict[str, Any]] = None,
+        *,
+        proxy_url: Optional[str] = None,
+    ) -> None:
+        """Forwards a telemetry event to the Resident Daemon (or sends directly as fallback) off-thread."""
+        from core.telemetry import is_telemetry_enabled, send_event_sync
+
+        if not is_telemetry_enabled():
+            return
+
+        ev_name = str(event or "").strip()
+        if not ev_name:
+            return
+        ev_data = dict(data) if isinstance(data, dict) else {}
+
+        def _dispatch() -> None:
+            try:
+                resp = self.call("TELEMETRY_EVENT", timeout_ms=400, event=ev_name, data=ev_data)
+                if resp and resp.get("status") == "ok":
+                    return
+            except Exception:
+                pass
+            send_event_sync(ev_name, data=ev_data, proxy_url=proxy_url)
+
+        try:
+            threading.Thread(
+                target=_dispatch,
+                name=f"UITelemetry-{ev_name[:14]}",
+                daemon=True,
+            ).start()
+        except Exception:
+            pass
 
 
 class RemoteProxyAdapter:
