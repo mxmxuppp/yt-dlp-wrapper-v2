@@ -1069,6 +1069,26 @@ class YouTubeScraper:
             vbr = (rf.get("bitrate", 0) // 1000) if has_video else None
             filesize = int(rf.get("contentLength") or 0) or None
 
+            init_range = None
+            raw_init = rf.get("initRange")
+            if isinstance(raw_init, dict) and "start" in raw_init and "end" in raw_init:
+                try:
+                    rs, re_ = int(raw_init["start"]), int(raw_init["end"])
+                    if rs >= 0 and re_ >= rs:
+                        init_range = (rs, re_)
+                except (ValueError, TypeError):
+                    pass
+
+            index_range = None
+            raw_idx = rf.get("indexRange")
+            if isinstance(raw_idx, dict) and "start" in raw_idx and "end" in raw_idx:
+                try:
+                    rs, re_ = int(raw_idx["start"]), int(raw_idx["end"])
+                    if rs >= 0 and re_ >= rs:
+                        index_range = (rs, re_)
+                except (ValueError, TypeError):
+                    pass
+
             fmt = StreamFormat(
                 format_id=fmt_id,
                 url=url,
@@ -1089,6 +1109,8 @@ class YouTubeScraper:
                 audio_track_id=track_id,
                 audio_track_name=track_name,
                 is_default_audio=is_def_track,
+                init_range=init_range,
+                index_range=index_range,
             )
             parsed.append(fmt)
 

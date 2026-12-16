@@ -15,10 +15,11 @@ import logging
 import threading
 import contextlib
 from pathlib import Path
-from typing import Optional, Callable, Dict, Set, Any, List, Iterable, Union, Generator
+from typing import Optional, Callable, Dict, Set, Any, List, Iterable, Union, Generator, TYPE_CHECKING
 
 from ui.filters import filter_media_url, FilterResult
-from scraper.models import MediaMetadata
+if TYPE_CHECKING:
+    from scraper.models import MediaMetadata
 
 logger = logging.getLogger("daemon.clipboard_engine")
 
@@ -359,8 +360,9 @@ class ClipboardEngine:
         try:
             meta: Optional[MediaMetadata] = None
             if callable(self.scraper_fn):
+                from scraper.models import MediaMetadata as _MM
                 res = self.scraper_fn(url)
-                meta = res.data if hasattr(res, "data") else (res if isinstance(res, MediaMetadata) else None)
+                meta = res.data if hasattr(res, "data") else (res if isinstance(res, _MM) else None)
             else:
                 # Lightweight InnerTube scrape only (never imports yt_dlp)
                 from scraper.youtube import YouTubeScraper

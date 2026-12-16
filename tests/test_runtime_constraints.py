@@ -437,3 +437,38 @@ finally:
             bridge._cancel_idle_exit_timer()
             bridge._pipeline.close()
             bridge._downloader.shutdown()
+
+    def test_native_webview_has_zero_dotnet_or_pywebview_imports(self):
+        """UI window stack must use native _wv2host.dll with zero pywebview, pythonnet, clr, or bottle."""
+        code = r"""
+import sys
+import ui.native_webview
+import ui.window
+from ui.bridge import WebBridge
+
+forbidden = [
+    "webview", "clr", "pythonnet", "clr_loader", "bottle",
+    "scraper.pipeline", "downloader", "yt_dlp", "PIL", "mutagen",
+]
+loaded = [m for m in forbidden if m in sys.modules]
+print("NATIVE_UI_FORBIDDEN=" + ",".join(loaded))
+assert not loaded, f"Native UI imported forbidden modules: {loaded}"
+
+if sys.platform == "win32":
+    dll = ui.native_webview.get_wv2_dll()
+    assert dll is not None
+
+bridge = WebBridge(window=None, config={})
+assert bridge._pipeline_inst is None
+assert bridge._downloader_inst is None
+print("NATIVE_UI_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "NATIVE_UI_OK" in proc.stdout

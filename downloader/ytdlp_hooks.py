@@ -951,26 +951,46 @@ def _install_ffmpeg_and_media_hooks() -> None:
         want_thumb = any(pp.__class__.__name__ == "EmbedThumbnailPP" for pp in pps_list)
         want_chapters = want_meta and bool(info.get("chapters"))
 
+        sliced_files = dl_params.get("range_sliced_files") or set()
+        kept_intervals = dl_params.get("range_kept_intervals") or []
+        any_range_sliced = bool(
+            kept_intervals
+            and any(os.path.abspath(str(fp)) in sliced_files for fp in files_to_merge)
+        )
+
         # Fast Path A: Pure in-process MP4+M4A mux (~20 ms, moov at tail -> mutagen tags/cover in ~15 ms)
-        if not needs_audio_transcode and not want_chapters and _try_fast_mp4_mux_only(files_to_merge, filename):
+        if not any_range_sliced and not needs_audio_transcode and not want_chapters and _try_fast_mp4_mux_only(files_to_merge, filename):
             info["__audio_transcoded"] = True
             return files_to_merge, info
 
-        # Fast Path B: One-Pass FFmpeg Finalizer (merges streams + transcodes audio if needed + embeds
-        # metadata/chapters + embeds PIL-converted JPEG cover + optional faststart in ONE disk pass!)
+        # Fast Path B: One-Pass FFmpeg Finalizer (merges streams + optional range cut + transcodes audio
+        # if needed + embeds metadata/chapters + embeds PIL-converted JPEG cover + faststart!)
         if len(files_to_merge) >= 2 and dest_ext in (".mp4", ".m4a", ".mov", ".mkv"):
             meta_file: Optional[Path] = None
             temp_cover_jpg: Optional[Path] = None
             temp_fast_mp3: Optional[Path] = None
+            temp_range_files: List[Path] = []
             temp_filename = prepend_extension(filename, "temp")
             try:
                 effective_files = list(files_to_merge)
                 effective_needs_transcode = needs_audio_transcode
                 req_fmts = info.get("requested_formats") or []
+                cancel_ev = dl_params.get("cancel_event")
 
-                # Multi-core parallel RAM MP3 pre-encode for MP4/MKV+MP3 (4-5x faster than single-threaded LAME!)
+                meta_source_info = info
+                if any_range_sliced:
+                    from downloader.range_downloader import adjust_chapters_for_intervals
+                    adj_chapters = adjust_chapters_for_intervals(info.get("chapters"), kept_intervals)
+                    meta_source_info = dict(info)
+                    meta_source_info["chapters"] = adj_chapters
+                    meta_source_info["duration"] = sum(max(0.0, e - s) for s, e in kept_intervals)
+                    info["chapters"] = adj_chapters
+
+                # Multi-core parallel RAM MP3 pre-encode for MP4/MKV+MP3 (skip for range-sliced inputs so
+                # FFmpeg cuts and encodes only the kept seconds directly on synced timestamps)
                 if (
-                    effective_needs_transcode
+                    not any_range_sliced
+                    and effective_needs_transcode
                     and target_acodec == "mp3"
                     and len(req_fmts) == len(effective_files)
                 ):
@@ -990,7 +1010,6 @@ def _install_ffmpeg_and_media_hooks() -> None:
                             aud_src = Path(effective_files[aud_idx])
                             cand_mp3 = dest_p.parent / f"_fast_a_{_uuid.uuid4().hex[:8]}.mp3"
                             mp3_preset = dl_params.get("mp3_preset") or "best"
-                            cancel_ev = dl_params.get("cancel_event")
                             ok_mp3 = transcode_audio_file(
                                 input_path=aud_src,
                                 dest_path=cand_mp3,
@@ -1009,55 +1028,177 @@ def _install_ffmpeg_and_media_hooks() -> None:
                                 raise
                             logger.debug("Parallel MP3 pre-encode fallback: %s", mp3_err)
 
-                cmd: List[str] = ["-y", "-loglevel", "error", "-threads", str(_safe_ffmpeg_threads())]
-                for fp in effective_files:
-                    cmd.extend(["-i", str(fp)])
+                def _prepare_meta_and_cover() -> Tuple[Optional[Path], Optional[Path], Optional[str]]:
+                    m_path: Optional[Path] = None
+                    c_jpg: Optional[Path] = None
+                    c_orig: Optional[str] = None
+                    if want_meta:
+                        m_path = _write_ffmetadata_file(meta_source_info, dest_p.parent)
+                    if want_thumb and dest_ext in (".mp4", ".m4a", ".mov") and info.get("thumbnails"):
+                        t_idx = next((-i for i, t in enumerate(info["thumbnails"][::-1], 1) if t.get("filepath")), None)
+                        if t_idx is not None:
+                            cand_fp = Path(info["thumbnails"][t_idx]["filepath"])
+                            if cand_fp.is_file() and cand_fp.stat().st_size > 0:
+                                c_orig = str(cand_fp)
+                                jpg_p = _convert_thumb_to_jpeg_in_process(cand_fp)
+                                if jpg_p is not None:
+                                    c_jpg = jpg_p
+                    return m_path, c_jpg, c_orig
+
+                def _trim_subtitles_after_cut() -> None:
+                    req_subs = info.get("requested_subtitles") or {}
+                    if not isinstance(req_subs, dict) or not req_subs:
+                        return
+                    from downloader.range_downloader import trim_vtt_file_for_intervals
+                    for sub_entry in req_subs.values():
+                        if isinstance(sub_entry, dict) and sub_entry.get("filepath"):
+                            sp = Path(sub_entry["filepath"])
+                            if sp.suffix.lower() == ".vtt" and sp.is_file():
+                                trim_vtt_file_for_intervals(sp, kept_intervals)
+
+                def _build_stream_maps(target_cmd: List[str]) -> None:
+                    audio_streams = 0
+                    if len(req_fmts) == len(effective_files):
+                        for i, fmt in enumerate(req_fmts):
+                            if fmt.get("vcodec") != "none":
+                                target_cmd.extend(["-map", f"{i}:v:0"])
+                            if fmt.get("acodec") != "none":
+                                target_cmd.extend(["-map", f"{i}:a:0"])
+                                aac_fixup = (
+                                    not effective_needs_transcode
+                                    and temp_fast_mp3 is None
+                                    and str(fmt.get("protocol") or "").startswith("m3u8")
+                                    and self.get_audio_codec(fmt["filepath"]) == "aac"
+                                )
+                                if aac_fixup:
+                                    target_cmd.extend([f"-bsf:a:{audio_streams}", "aac_adtstoasc"])
+                                audio_streams += 1
+                    else:
+                        for i in range(len(effective_files)):
+                            target_cmd.extend(["-map", str(i)])
+
+                ffmpeg_run = _get_embedded_ffmpeg_runner()
+                threads_str = str(_safe_ffmpeg_threads())
+
+                # Multi-interval SponsorBlock cut on range-sliced streams: slice each interval from raw inputs,
+                # then concat + embed metadata/chapters/cover + faststart.
+                if any_range_sliced and len(kept_intervals) > 1:
+                    import uuid as _uuid
+                    run_id = _uuid.uuid4().hex[:8]
+                    part_paths: List[Path] = []
+                    all_parts_ok = True
+                    for idx, (sk, ek) in enumerate(kept_intervals):
+                        if cancel_ev and cancel_ev.is_set():
+                            from downloader.models import DownloadCancelledError
+                            raise DownloadCancelledError("Загрузка отменена")
+                        dur_k = max(0.05, float(ek) - float(sk))
+                        part_p = dest_p.parent / f"_rcut_part_{run_id}_{idx:03d}{dest_ext}"
+                        temp_range_files.append(part_p)
+                        p_cmd: List[str] = ["-y", "-loglevel", "error", "-threads", threads_str]
+                        for fp in effective_files:
+                            p_cmd.extend(["-seek_timestamp", "1", "-ss", f"{sk:.3f}", "-t", f"{dur_k:.3f}", "-i", str(fp)])
+                        _build_stream_maps(p_cmd)
+                        p_cmd.extend(["-c:v:0", "copy"])
+                        if effective_needs_transcode and extra_args:
+                            p_cmd.extend(list(extra_args))
+                        else:
+                            p_cmd.extend(["-c:a", "copy"])
+                        p_cmd.extend(["-avoid_negative_ts", "make_zero", str(part_p)])
+                        rc_p, _, err_p = ffmpeg_run(p_cmd)
+                        if rc_p != 0 or not part_p.is_file() or part_p.stat().st_size == 0:
+                            logger.warning("Range multi-cut part #%d failed (rc=%s): %s", idx, rc_p, (err_p or "")[-240:])
+                            all_parts_ok = False
+                            break
+                        part_paths.append(part_p)
+
+                    if all_parts_ok and part_paths:
+                        concat_list = dest_p.parent / f"_rcut_concat_{run_id}.txt"
+                        temp_range_files.append(concat_list)
+                        c_lines = [
+                            f"file '{pp.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                            for pp in part_paths
+                        ]
+                        concat_list.write_text("\n".join(c_lines) + "\n", encoding="utf-8")
+
+                        meta_file, cover_jpg, orig_thumb_fp = _prepare_meta_and_cover()
+                        if cover_jpg is not None and orig_thumb_fp and str(cover_jpg) != orig_thumb_fp:
+                            temp_cover_jpg = cover_jpg
+
+                        cmd_c: List[str] = [
+                            "-y", "-loglevel", "error", "-threads", threads_str,
+                            "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                        ]
+                        next_i = 1
+                        meta_idx: Optional[int] = None
+                        if meta_file is not None:
+                            cmd_c.extend(["-i", str(meta_file)])
+                            meta_idx = next_i
+                            next_i += 1
+                        cover_idx: Optional[int] = None
+                        if cover_jpg is not None:
+                            cmd_c.extend(["-i", str(cover_jpg)])
+                            cover_idx = next_i
+                            next_i += 1
+
+                        cmd_c.extend(["-map", "0:v:0?", "-map", "0:a?"])
+                        if cover_idx is not None:
+                            cmd_c.extend(["-map", f"{cover_idx}:v:0"])
+                        if meta_idx is not None:
+                            cmd_c.extend(["-map_metadata", str(meta_idx), "-map_chapters", str(meta_idx)])
+                        cmd_c.extend(["-c:v:0", "copy", "-c:a", "copy"])
+                        if cover_idx is not None:
+                            cmd_c.extend(["-c:v:1", "copy", "-disposition:v:1", "attached_pic"])
+                        if dest_ext in (".mp4", ".m4a", ".mov") and (not want_thumb or cover_idx is not None):
+                            cmd_c.extend(["-movflags", "+faststart"])
+                        cmd_c.append(str(temp_filename))
+
+                        self.to_screen(f'Merging and cutting formats into "{filename}"')
+                        rc_c, _, err_c = ffmpeg_run(cmd_c)
+                        if rc_c == 0 and Path(temp_filename).is_file() and Path(temp_filename).stat().st_size > 0:
+                            os.replace(temp_filename, filename)
+                            info["__audio_transcoded"] = True
+                            dl_params.setdefault("range_cut_applied_files", set()).add(os.path.abspath(filename))
+                            if meta_idx is not None:
+                                info["__metadata_embedded"] = True
+                            if cover_idx is not None:
+                                info["__thumbnail_embedded"] = True
+                                if orig_thumb_fp:
+                                    info["__embedded_orig_thumb"] = orig_thumb_fp
+                            _trim_subtitles_after_cut()
+                            return files_to_merge, info
+                        logger.warning("Range multi-cut concat failed (rc=%s): %s", rc_c, (err_c or "")[-240:])
+                    raise ff_mod.FFmpegPostProcessorError("Не удалось склеить обрезанные сегменты медиафайла")
+
+                # Single-interval range cut OR standard one-pass finalizer
+                cmd: List[str] = ["-y", "-loglevel", "error", "-threads", threads_str]
+                if any_range_sliced and len(kept_intervals) == 1:
+                    s0, e0 = kept_intervals[0]
+                    dur0 = max(0.05, float(e0) - float(s0))
+                    for fp in effective_files:
+                        cmd.extend(["-seek_timestamp", "1", "-ss", f"{s0:.3f}", "-t", f"{dur0:.3f}", "-i", str(fp)])
+                else:
+                    for fp in effective_files:
+                        cmd.extend(["-i", str(fp)])
+
+                meta_file, cover_jpg, orig_thumb_fp = _prepare_meta_and_cover()
+                if cover_jpg is not None and orig_thumb_fp and str(cover_jpg) != orig_thumb_fp:
+                    temp_cover_jpg = cover_jpg
 
                 next_idx = len(effective_files)
-                meta_idx: Optional[int] = None
-                if want_meta:
-                    meta_file = _write_ffmetadata_file(info, dest_p.parent)
-                    if meta_file is not None:
-                        cmd.extend(["-i", str(meta_file)])
-                        meta_idx = next_idx
-                        next_idx += 1
+                meta_idx = None
+                if meta_file is not None:
+                    cmd.extend(["-i", str(meta_file)])
+                    meta_idx = next_idx
+                    next_idx += 1
 
-                cover_idx: Optional[int] = None
-                orig_thumb_fp: Optional[str] = None
-                if want_thumb and dest_ext in (".mp4", ".m4a", ".mov") and info.get("thumbnails"):
-                    t_idx = next((-i for i, t in enumerate(info["thumbnails"][::-1], 1) if t.get("filepath")), None)
-                    if t_idx is not None:
-                        cand_fp = Path(info["thumbnails"][t_idx]["filepath"])
-                        if cand_fp.is_file() and cand_fp.stat().st_size > 0:
-                            orig_thumb_fp = str(cand_fp)
-                            jpg_p = _convert_thumb_to_jpeg_in_process(cand_fp)
-                            if jpg_p is not None:
-                                if jpg_p != cand_fp:
-                                    temp_cover_jpg = jpg_p
-                                cmd.extend(["-i", str(jpg_p)])
-                                cover_idx = next_idx
-                                next_idx += 1
+                cover_idx = None
+                if cover_jpg is not None:
+                    cmd.extend(["-i", str(cover_jpg)])
+                    cover_idx = next_idx
+                    next_idx += 1
 
                 # Stream mapping
-                audio_streams = 0
-                if len(req_fmts) == len(effective_files):
-                    for i, fmt in enumerate(req_fmts):
-                        if fmt.get("vcodec") != "none":
-                            cmd.extend(["-map", f"{i}:v:0"])
-                        if fmt.get("acodec") != "none":
-                            cmd.extend(["-map", f"{i}:a:0"])
-                            aac_fixup = (
-                                not effective_needs_transcode
-                                and temp_fast_mp3 is None
-                                and str(fmt.get("protocol") or "").startswith("m3u8")
-                                and self.get_audio_codec(fmt["filepath"]) == "aac"
-                            )
-                            if aac_fixup:
-                                cmd.extend([f"-bsf:a:{audio_streams}", "aac_adtstoasc"])
-                            audio_streams += 1
-                else:
-                    for i in range(len(effective_files)):
-                        cmd.extend(["-map", str(i)])
+                _build_stream_maps(cmd)
 
                 if cover_idx is not None:
                     cmd.extend(["-map", f"{cover_idx}:v:0"])
@@ -1073,18 +1214,24 @@ def _install_ffmpeg_and_media_hooks() -> None:
                 else:
                     cmd.extend(["-c:a", "copy"])
 
+                if any_range_sliced:
+                    cmd.extend(["-avoid_negative_ts", "make_zero"])
+
                 # Apply +faststart ONCE at the end if no further post-processing will mutate the file
-                if dest_ext in (".mp4", ".m4a", ".mov") and not defer_faststart and (not want_thumb or cover_idx is not None):
+                allow_faststart_now = (not defer_faststart) or any_range_sliced
+                if dest_ext in (".mp4", ".m4a", ".mov") and allow_faststart_now and (not want_thumb or cover_idx is not None):
                     cmd.extend(["-movflags", "+faststart"])
 
                 cmd.append(str(temp_filename))
 
                 self.to_screen(f'Merging formats into "{filename}"')
-                ffmpeg_run = _get_embedded_ffmpeg_runner()
                 rc, _, err = ffmpeg_run(cmd)
                 if rc == 0 and Path(temp_filename).is_file() and Path(temp_filename).stat().st_size > 0:
                     os.replace(temp_filename, filename)
                     info["__audio_transcoded"] = True
+                    if any_range_sliced:
+                        dl_params.setdefault("range_cut_applied_files", set()).add(os.path.abspath(filename))
+                        _trim_subtitles_after_cut()
                     if meta_idx is not None:
                         info["__metadata_embedded"] = True
                     if cover_idx is not None:
@@ -1093,10 +1240,19 @@ def _install_ffmpeg_and_media_hooks() -> None:
                             info["__embedded_orig_thumb"] = orig_thumb_fp
                     return files_to_merge, info
                 logger.debug("One-pass FFmpeg finalize fallback (rc=%s): %s", rc, (err or "")[-240:])
+                if any_range_sliced:
+                    raise ff_mod.FFmpegPostProcessorError(f"Range merge/cut failed (rc={rc}): {(err or '')[-240:]}")
+            except ff_mod.FFmpegPostProcessorError:
+                raise
             except Exception as one_err:
+                from downloader.models import DownloadCancelledError
+                if isinstance(one_err, DownloadCancelledError):
+                    raise
+                if any_range_sliced:
+                    raise ff_mod.FFmpegPostProcessorError(f"Range merge/cut failed: {one_err}") from one_err
                 logger.debug("One-pass FFmpeg finalize exception fallback: %s", one_err)
             finally:
-                for p_clean in (meta_file, temp_cover_jpg, temp_fast_mp3):
+                for p_clean in (meta_file, temp_cover_jpg, temp_fast_mp3, *temp_range_files):
                     if p_clean is not None:
                         try:
                             if p_clean.is_file():
@@ -1151,6 +1307,31 @@ def _install_ffmpeg_and_media_hooks() -> None:
     def _vc_run(self, info):
         filename, source_ext = info["filepath"], info["ext"].lower()
         target_ext, _skip_msg = ff_mod.resolve_mapping(source_ext, self.mapping)
+        dl_params = getattr(self._downloader, "params", {}) or {}
+        sliced_files = dl_params.get("range_sliced_files") or set()
+        cut_applied = dl_params.get("range_cut_applied_files") or set()
+        kept_intervals = dl_params.get("range_kept_intervals") or []
+        abs_fp = os.path.abspath(str(filename))
+        if kept_intervals and abs_fp in sliced_files and abs_fp not in cut_applied:
+            # Cut single range-sliced stream on its original timeline before any container remux resets PTS
+            from downloader.media_cutter import cut_and_trim_media_file
+            s0 = kept_intervals[0][0]
+            e0 = kept_intervals[-1][1]
+            cuts = [
+                (kept_intervals[i][1], kept_intervals[i + 1][0])
+                for i in range(len(kept_intervals) - 1)
+                if kept_intervals[i + 1][0] > kept_intervals[i][1]
+            ]
+            cut_and_trim_media_file(
+                input_path=Path(filename),
+                trim_start=s0,
+                trim_end=e0,
+                cut_segments=cuts or None,
+                duration=float(info.get("duration") or 0) or None,
+                cancel_event=dl_params.get("cancel_event"),
+                seek_timestamp=True,
+            )
+            dl_params.setdefault("range_cut_applied_files", set()).add(abs_fp)
         if _skip_msg and not info.get("__audio_transcoded"):
             extra_args = self._configuration_args(self.basename or "ffmpeg", ["_o1", "_o", ""])
             target_acodec = _extract_target_audio_codec(extra_args)
@@ -1167,7 +1348,7 @@ def _install_ffmpeg_and_media_hooks() -> None:
 
     FFmpegVideoConvertorPP.run = _pp_run_wrapper(ff_mod.PostProcessor._restrict_to(images=False)(_vc_run))
 
-    # 6. FFmpegExtractAudioPP: fast in-process _ffmpeg.pyd extraction
+    # 6. FFmpegExtractAudioPP: fast in-process _ffmpeg.pyd extraction (with range-sliced cut support)
     FFmpegExtractAudioPP = ff_mod.FFmpegExtractAudioPP
     _orig_ea_run = FFmpegExtractAudioPP.run
 
@@ -1175,8 +1356,54 @@ def _install_ffmpeg_and_media_hooks() -> None:
         target_format, _skip_msg = ff_mod.resolve_mapping(information["ext"], self.mapping)
         if target_format == "best" and information["ext"] in self.COMMON_AUDIO_EXTS:
             target_format = None
+
+        dl_params = getattr(self._downloader, "params", {}) or {}
+        sliced_files = dl_params.get("range_sliced_files") or set()
+        kept_intervals = dl_params.get("range_kept_intervals") or []
+        src_fp = information.get("filepath")
+        if kept_intervals and src_fp and os.path.abspath(str(src_fp)) in sliced_files:
+            from downloader.media_cutter import cut_range_sliced_audio
+            from downloader.range_downloader import adjust_chapters_for_intervals
+
+            eff_target = (target_format or str(information.get("ext") or "opus")).lower().strip(".")
+            if eff_target == "best":
+                eff_target = "mp3"
+            src_p = Path(src_fp)
+            dest_p = src_p.with_suffix("." + eff_target)
+            src_codec = in_process_get_audio_codec(src_p)
+            if not src_codec:
+                raw_ac = str(information.get("acodec") or "").lower()
+                if "opus" in raw_ac:
+                    src_codec = "opus"
+                elif "mp4a" in raw_ac or "aac" in raw_ac:
+                    src_codec = "aac"
+                elif "mp3" in raw_ac:
+                    src_codec = "mp3"
+                elif "vorbis" in raw_ac:
+                    src_codec = "vorbis"
+                elif "flac" in raw_ac:
+                    src_codec = "flac"
+
+            ok = cut_range_sliced_audio(
+                src_path=src_p,
+                dest_path=dest_p,
+                target_fmt=eff_target,
+                kept_intervals=kept_intervals,
+                src_codec=src_codec,
+                preferred_quality=self._preferredquality,
+                mp3_preset=dl_params.get("mp3_preset"),
+                cancel_event=dl_params.get("cancel_event"),
+            )
+            if ok and dest_p.is_file() and dest_p.stat().st_size > 0:
+                information["filepath"] = str(dest_p)
+                information["ext"] = eff_target
+                information["chapters"] = adjust_chapters_for_intervals(information.get("chapters"), kept_intervals)
+                dl_params.setdefault("range_cut_applied_files", set()).add(os.path.abspath(str(dest_p)))
+                to_del = [str(src_p)] if os.path.abspath(str(dest_p)) != os.path.abspath(str(src_p)) else []
+                return to_del, information
+            raise ff_mod.FFmpegPostProcessorError(f"Не удалось вырезать и сконвертировать аудио в {eff_target}")
+
         if target_format:
-            dl_params = getattr(self._downloader, "params", {}) or {}
             mp3_preset = dl_params.get("mp3_preset")
             cancel_ev = dl_params.get("cancel_event")
             tracker = dl_params.get("progress_tracker")
@@ -1203,6 +1430,20 @@ def _install_ffmpeg_and_media_hooks() -> None:
         return _orig_ea_run(self, information)
 
     FFmpegExtractAudioPP.run = _pp_run_wrapper(ff_mod.PostProcessor._restrict_to(images=False)(_ea_run))
+
+    # 6b. FFmpegFixupM4aPP: skip intermediate de-fragmentation on range-sliced m4a so timestamps stay intact
+    FFmpegFixupM4aPP = ff_mod.FFmpegFixupM4aPP
+    _orig_fixup_m4a_run = FFmpegFixupM4aPP.run
+
+    def _fixup_m4a_run(self, info):
+        dl_params = getattr(self._downloader, "params", {}) or {}
+        sliced_files = dl_params.get("range_sliced_files") or ()
+        fp = info.get("filepath")
+        if fp and os.path.abspath(str(fp)) in sliced_files and dl_params.get("range_kept_intervals"):
+            return [], info
+        return _orig_fixup_m4a_run(self, info)
+
+    FFmpegFixupM4aPP.run = _pp_run_wrapper(ff_mod.PostProcessor._restrict_to(images=False)(_fixup_m4a_run))
 
     # 7. FFmpegMetadataPP: skip if already muxed in one-pass; else fast mutagen tagging
     FFmpegMetadataPP = ff_mod.FFmpegMetadataPP
@@ -1273,6 +1514,30 @@ def _install_ffmpeg_and_media_hooks() -> None:
     FFmpegPostProcessor._embedded_hooks_installed = True
 
 
+def _install_range_downloader_hook() -> None:
+    """Hooks HttpFD.real_download to fetch only needed DASH segments (fMP4 sidx / WebM Cues) when trimming."""
+    from yt_dlp.downloader.http import HttpFD
+
+    if getattr(HttpFD, "_range_section_hook_installed", False):
+        return
+
+    _orig_real_download = HttpFD.real_download
+
+    def _range_real_download(self, filename, info_dict):
+        params = getattr(self, "params", None) or {}
+        kept_intervals = params.get("range_kept_intervals")
+        if kept_intervals:
+            from downloader.range_downloader import download_ranged_media_stream
+
+            if download_ranged_media_stream(self, filename, info_dict, kept_intervals):
+                params.setdefault("range_sliced_files", set()).add(os.path.abspath(str(filename)))
+                return True
+        return _orig_real_download(self, filename, info_dict)
+
+    HttpFD.real_download = _range_real_download
+    HttpFD._range_section_hook_installed = True
+
+
 def install_ytdlp_runtime_hooks() -> bool:
     """Installs all embedded runtime hooks onto the currently imported yt_dlp module.
     Idempotent and safe to call multiple times."""
@@ -1285,5 +1550,6 @@ def install_ytdlp_runtime_hooks() -> bool:
         _publish_compat_submodules()
         _install_quickjs_hooks()
         _install_ffmpeg_and_media_hooks()
+        _install_range_downloader_hook()
         _HOOKS_INSTALLED_FOR_ID = mod_id
         return True

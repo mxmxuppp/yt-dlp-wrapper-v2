@@ -223,31 +223,19 @@ def _run_webview2_worker(
     proxy_url: Optional[str] = None,
     timeout_s: float = 180.0,
 ) -> Dict[str, Any]:
-    """Runs inside a dedicated subprocess on an STA WinForms thread."""
+    """Runs inside a dedicated subprocess using the zero-.NET native Win32 WebView2 host."""
     if sys.platform != "win32":
         return {"ok": False, "error": "WebView2 поддерживается только на Windows", "error_code": "UNSUPPORTED_OS"}
 
     _init_windows_dpi_and_app_id()
-    dpi_scale = _get_primary_dpi_scale()
     icon_path = _resolve_app_icon_path()
 
     try:
-        import clr
-        import webview.platforms.edgechromium as ec
-        from System.Threading import ApartmentState, Thread, ThreadStart
-        import System.Windows.Forms as WinForms
-        import System.Drawing as Drawing
-
-        wv_lib = Path(ec.__file__).parent.parent / "lib"
-        clr.AddReference(str(wv_lib / "Microsoft.Web.WebView2.Core.dll"))
-        clr.AddReference(str(wv_lib / "Microsoft.Web.WebView2.WinForms.dll"))
-        from Microsoft.Web.WebView2.Core import (
-            CoreWebView2Environment,
-            CoreWebView2EnvironmentOptions,
-        )
-        from Microsoft.Web.WebView2.WinForms import WebView2
+        from ui.native_webview import NativeWebViewWindow
     except Exception as e:
         return {"ok": False, "error": f"WebView2 runtime недоступен: {e}", "error_code": "WEBVIEW2_MISSING"}
+
+    import threading
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     is_login = (mode == "login")
@@ -259,235 +247,162 @@ def _run_webview2_worker(
         "error_code": "",
     }
 
-    def sta_main() -> None:
-        WinForms.Application.EnableVisualStyles()
-        try:
-            WinForms.Application.SetCompatibleTextRenderingDefault(False)
-        except Exception:
-            pass
+    extra_args = ["--disable-background-networking", "--disable-features=Translate,MediaRouter"]
+    if proxy_url:
+        extra_args.append(f"--proxy-server={proxy_url}")
 
-        form = WinForms.Form()
-        form.AutoScaleMode = WinForms.AutoScaleMode.Dpi
-        if is_login:
-            form.Text = "Вход в YouTube — yt-dlp-wrapper"
-            form.ClientSize = Drawing.Size(int(520 * dpi_scale), int(680 * dpi_scale))
-            form.MinimumSize = Drawing.Size(int(420 * dpi_scale), int(520 * dpi_scale))
-            form.StartPosition = WinForms.FormStartPosition.CenterScreen
-            form.BackColor = Drawing.Color.FromArgb(12, 12, 12)
-            if icon_path and icon_path.is_file():
-                try:
-                    form.Icon = Drawing.Icon(str(icon_path))
-                except Exception:
-                    pass
-        else:
-            form.FormBorderStyle = getattr(WinForms.FormBorderStyle, "None")
-            form.ShowInTaskbar = False
-            form.Opacity = 0.0
-            form.Size = Drawing.Size(1, 1)
-            form.StartPosition = WinForms.FormStartPosition.Manual
-            form.Location = Drawing.Point(-32000, -32000)
+    window = NativeWebViewWindow(
+        title="Вход в YouTube — yt-dlp-wrapper",
+        url=LOGIN_URL if is_login else REFRESH_URL,
+        width=520,
+        height=680,
+        min_size=(420, 520),
+        resizable=True,
+        background_color="#0C0C0C",
+        user_data_dir=str(profile_dir),
+        browser_args=" ".join(extra_args),
+        icon_path=str(icon_path) if (is_login and icon_path and icon_path.is_file()) else None,
+        debug=False,
+        stealth=not is_login,
+        banner_text="  Войдите в аккаунт Google — окно закроется автоматически" if is_login else None,
+    )
 
-        wv = WebView2()
-        wv.Dock = WinForms.DockStyle.Fill
+    state_lock = threading.Lock()
+    stop_event = threading.Event()
+    state: Dict[str, Any] = {
+        "closing": False,
+        "last_cookies": [],
+        "nav_done": False,
+        "auth_seen_at": 0.0,
+        "cur_url": "",
+    }
 
-        if is_login:
-            banner = WinForms.Label()
-            banner.Dock = WinForms.DockStyle.Top
-            banner.Height = int(30 * dpi_scale)
-            banner.Text = "  Войдите в аккаунт Google — окно закроется автоматически"
-            banner.ForeColor = Drawing.Color.FromArgb(175, 215, 225)
-            banner.BackColor = Drawing.Color.FromArgb(18, 22, 26)
-            banner.TextAlign = Drawing.ContentAlignment.MiddleLeft
-            banner.Font = Drawing.Font("Segoe UI", 9.0)
-            form.Controls.Add(wv)
-            form.Controls.Add(banner)
-        else:
-            form.Controls.Add(wv)
-
-        state = {
-            "core": None,
-            "closing": False,
-            "last_cookies": [],
-            "nav_done": False,
-            "auth_seen_at": 0.0,
-            "polling_cookies": False,
-        }
-
-        def finish_and_close(ok: bool, cookies: List[Dict[str, Any]], err: str = "", code: str = "", cancelled: bool = False) -> None:
+    def finish_and_close(
+        ok: bool,
+        cookies: List[Dict[str, Any]],
+        err: str = "",
+        code: str = "",
+        cancelled: bool = False,
+    ) -> None:
+        with state_lock:
             if state["closing"]:
                 return
             state["closing"] = True
-            result["ok"] = ok
-            result["cookies"] = cookies
-            result["error"] = err
-            result["error_code"] = code
-            result["cancelled"] = cancelled
-            try:
-                form.Close()
-            except Exception:
-                pass
+        stop_event.set()
+        result["ok"] = ok
+        result["cookies"] = cookies
+        result["error"] = err
+        result["error_code"] = code
+        result["cancelled"] = cancelled
+        try:
+            window.destroy()
+        except Exception:
+            pass
 
-        def snapshot_cookies(on_done) -> None:
-            core = state["core"]
-            if core is None or state["polling_cookies"]:
+    def on_ready(_bpid: int, hr: int) -> None:
+        if hr < 0:
+            finish_and_close(
+                False,
+                [],
+                f"Не удалось инициализировать WebView2 (0x{hr & 0xFFFFFFFF:08X})",
+                "WEBVIEW2_INIT_FAILED",
+            )
+
+    def on_cookies(cks: List[Dict[str, Any]]) -> None:
+        with state_lock:
+            if state["closing"]:
                 return
-            state["polling_cookies"] = True
-            try:
-                task = core.CookieManager.GetCookiesAsync("")
-            except Exception:
-                state["polling_cookies"] = False
-                return
+            state["last_cookies"] = cks
+            cur_url = str(state["cur_url"] or "").lower()
+            nav_done = bool(state["nav_done"])
+            auth_seen_at = float(state["auth_seen_at"])
 
-            t_poll = WinForms.Timer()
-            t_poll.Interval = 30
+        if not cur_url:
+            cur_url = window.get_source_url().lower()
 
-            def _tick(s, a):
-                if not task.IsCompleted:
-                    return
-                t_poll.Stop()
-                t_poll.Dispose()
-                state["polling_cookies"] = False
-                extracted: List[Dict[str, Any]] = []
-                try:
-                    for c in task.Result:
-                        extracted.append(_convert_wv2_cookie(c))
-                    state["last_cookies"] = extracted
-                except Exception:
-                    pass
-                on_done(extracted)
+        has_auth = _has_youtube_auth_cookies(cks)
+        on_yt = (
+            cur_url.startswith("https://www.youtube.com")
+            or cur_url.startswith("https://music.youtube.com")
+            or cur_url.startswith("https://m.youtube.com")
+        )
+        if is_login:
+            if has_auth and on_yt:
+                if not auth_seen_at:
+                    with state_lock:
+                        state["auth_seen_at"] = time.monotonic()
+                elif (time.monotonic() - auth_seen_at) >= 0.7:
+                    finish_and_close(True, cks)
+        else:
+            if has_auth:
+                finish_and_close(True, cks)
+            elif nav_done:
+                finish_and_close(
+                    False,
+                    cks,
+                    "Сессия YouTube в WebView2 истекла — войдите снова",
+                    "SESSION_EXPIRED",
+                )
 
-            t_poll.Tick += _tick
-            t_poll.Start()
+    def on_nav_completed(_is_ok: bool, cur_url: str) -> None:
+        with state_lock:
+            state["nav_done"] = True
+            if cur_url:
+                state["cur_url"] = cur_url
+        if not is_login:
+            def _delayed_check() -> None:
+                if not stop_event.wait(0.5):
+                    window.request_cookies("")
+            threading.Thread(target=_delayed_check, daemon=True).start()
+        else:
+            window.request_cookies("")
 
-        def on_loaded(sender, args):
-            try:
-                hwnd = int(form.Handle.ToInt64())
-                if is_login:
-                    _apply_native_window_chrome(hwnd, icon_path)
-                else:
-                    _make_window_stealth_toolwindow(hwnd)
-            except Exception:
-                pass
-
-            opts = CoreWebView2EnvironmentOptions()
-            extra = ["--disable-background-networking", "--disable-features=Translate,MediaRouter"]
-            if proxy_url:
-                extra.append(f"--proxy-server={proxy_url}")
-            opts.AdditionalBrowserArguments = " ".join(extra)
-
-            env_task = CoreWebView2Environment.CreateAsync(None, str(profile_dir), opts)
-            t_env = WinForms.Timer()
-            t_env.Interval = 25
-
-            def _check_env(s, a):
-                if not env_task.IsCompleted:
-                    return
-                t_env.Stop()
-                t_env.Dispose()
-                try:
-                    env = env_task.Result
-                except Exception as ex:
-                    finish_and_close(False, [], f"Ошибка запуска WebView2: {ex}", "WEBVIEW2_INIT_FAILED")
-                    return
-
-                def on_init_done(s2, a2):
-                    if not getattr(a2, "IsSuccess", True):
-                        finish_and_close(False, [], "Не удалось инициализировать WebView2", "WEBVIEW2_INIT_FAILED")
-                        return
-                    core = wv.CoreWebView2
-                    state["core"] = core
-
-                    def _handle_cookies(cks: List[Dict[str, Any]]) -> None:
-                        if state["closing"]:
-                            return
-                        has_auth = _has_youtube_auth_cookies(cks)
-                        cur_url = str(getattr(core, "Source", "") or "").lower()
-                        on_yt = (
-                            cur_url.startswith("https://www.youtube.com")
-                            or cur_url.startswith("https://music.youtube.com")
-                            or cur_url.startswith("https://m.youtube.com")
-                        )
-                        if is_login:
-                            if has_auth and on_yt:
-                                if not state["auth_seen_at"]:
-                                    state["auth_seen_at"] = time.monotonic()
-                                elif (time.monotonic() - state["auth_seen_at"]) >= 0.7:
-                                    finish_and_close(True, cks)
-                        else:
-                            if has_auth:
-                                finish_and_close(True, cks)
-                            elif state["nav_done"]:
-                                finish_and_close(
-                                    False,
-                                    cks,
-                                    "Сессия YouTube в WebView2 истекла — войдите снова",
-                                    "SESSION_EXPIRED",
-                                )
-
-                    def on_nav_completed(s3, a3):
-                        state["nav_done"] = True
-                        if not is_login:
-                            t_wait = WinForms.Timer()
-                            t_wait.Interval = 500
-
-                            def _after_nav(s4, a4):
-                                t_wait.Stop()
-                                t_wait.Dispose()
-                                snapshot_cookies(_handle_cookies)
-
-                            t_wait.Tick += _after_nav
-                            t_wait.Start()
-                        else:
-                            snapshot_cookies(_handle_cookies)
-
-                    core.NavigationCompleted += on_nav_completed
-                    core.Navigate(LOGIN_URL if is_login else REFRESH_URL)
-
-                    if is_login:
-                        t_watch = WinForms.Timer()
-                        t_watch.Interval = 1000
-                        t_watch.Tick += lambda s5, a5: snapshot_cookies(_handle_cookies)
-                        t_watch.Start()
-
-                wv.CoreWebView2InitializationCompleted += on_init_done
-                wv.EnsureCoreWebView2Async(env)
-
-            t_env.Tick += _check_env
-            t_env.Start()
-
-        def on_closing(sender, args):
-            if not state["closing"]:
+    def on_closing() -> bool:
+        with state_lock:
+            already = state["closing"]
+            last_cks = list(state["last_cookies"])
+            if not already:
                 state["closing"] = True
-                if _has_youtube_auth_cookies(state["last_cookies"]):
-                    result["ok"] = True
-                    result["cookies"] = state["last_cookies"]
-                else:
-                    result["ok"] = False
-                    result["cancelled"] = is_login
-                    result["error"] = "Окно входа закрыто до завершения авторизации" if is_login else "Таймаут обновления сессии"
-                    result["error_code"] = "CANCELLED" if is_login else "TIMEOUT"
-
-        form.Load += on_loaded
-        form.FormClosing += on_closing
-
-        kill_t = WinForms.Timer()
-        kill_t.Interval = max(5000, int(timeout_s * 1000))
-
-        def _on_timeout(s, a):
-            kill_t.Stop()
-            if _has_youtube_auth_cookies(state["last_cookies"]):
-                finish_and_close(True, state["last_cookies"])
+        if not already:
+            stop_event.set()
+            if _has_youtube_auth_cookies(last_cks):
+                result["ok"] = True
+                result["cookies"] = last_cks
             else:
-                finish_and_close(False, state["last_cookies"], "Таймаут ожидания авторизации YouTube", "TIMEOUT")
+                result["ok"] = False
+                result["cancelled"] = is_login
+                result["error"] = "Окно входа закрыто до завершения авторизации" if is_login else "Таймаут обновления сессии"
+                result["error_code"] = "CANCELLED" if is_login else "TIMEOUT"
+        return True
 
-        kill_t.Tick += _on_timeout
-        kill_t.Start()
-        WinForms.Application.Run(form)
+    window.events.ready += on_ready
+    window.events.nav_completed += on_nav_completed
+    window.events.cookies += on_cookies
+    window.events.closing += on_closing
 
-    th = Thread(ThreadStart(sta_main))
-    th.SetApartmentState(ApartmentState.STA)
-    th.Start()
-    th.Join(int((timeout_s + 5.0) * 1000))
+    if is_login:
+        def _poll_loop() -> None:
+            while not stop_event.wait(1.0):
+                window.request_cookies("")
+        threading.Thread(target=_poll_loop, name="Wv2AuthCookiePoll", daemon=True).start()
+
+    def _timeout_guard() -> None:
+        if not stop_event.wait(max(5.0, float(timeout_s))):
+            with state_lock:
+                last_cks = list(state["last_cookies"])
+            if _has_youtube_auth_cookies(last_cks):
+                finish_and_close(True, last_cks)
+            else:
+                finish_and_close(False, last_cks, "Таймаут ожидания авторизации YouTube", "TIMEOUT")
+
+    threading.Thread(target=_timeout_guard, name="Wv2AuthTimeout", daemon=True).start()
+
+    try:
+        window.run()
+    except Exception as e:
+        finish_and_close(False, [], f"Ошибка запуска WebView2: {e}", "WEBVIEW2_INIT_FAILED")
+    finally:
+        stop_event.set()
     return result
 
 

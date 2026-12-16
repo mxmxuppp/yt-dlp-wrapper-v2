@@ -34,7 +34,6 @@ EMBED_ZIP_NAME = f"python-{PY_VER}-embed-amd64.zip"
 EMBED_URL = f"https://www.python.org/ftp/python/{PY_VER}/{EMBED_ZIP_NAME}"
 
 PIP_PACKAGES = [
-    "pywebview",
     "requests[socks]",
     "pillow",
     "mutagen",
@@ -290,6 +289,70 @@ def build_native_launcher(stage_dir: Path) -> Path:
     return out_exe
 
 
+def build_native_wv2host(stage_dir: Path) -> Path:
+    src_c = PROJECT_ROOT / "ui" / "wv2host" / "wv2host.c"
+    if not src_c.is_file():
+        raise RuntimeError(f"Native WebView2 host source missing: {src_c}")
+
+    gcc = shutil.which("gcc")
+    if not gcc:
+        raise RuntimeError("'gcc' (LLVM-MinGW / MinGW-w64) is required to build ui/_wv2host.dll")
+
+    out_dll = stage_dir / "ui" / "_wv2host.dll"
+    print(f"[4/6] Compiling native WebView2 host {out_dll.name} ...")
+    cc_cmd = [
+        gcc,
+        "-shared",
+        "-O2",
+        "-s",
+        "-Wall",
+        "-Wextra",
+        str(src_c),
+        "-o",
+        str(out_dll),
+        "-luser32",
+        "-lgdi32",
+        "-lole32",
+        "-lshell32",
+        "-ldwmapi",
+        "-luuid",
+    ]
+    res = subprocess.run(cc_cmd, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"gcc failed building _wv2host.dll with exit code {res.returncode}")
+
+    wv2_src_dir = stage_dir / "ui" / "wv2host"
+    if wv2_src_dir.is_dir():
+        shutil.rmtree(wv2_src_dir, ignore_errors=True)
+    return out_dll
+
+
+def precompile_stage_bytecode(stage_dir: Path) -> None:
+    """Precompiles .pyc files with the embedded Python runtime so first cold start skips compilation."""
+    py_exe = stage_dir / "runtime" / "python.exe"
+    targets = [
+        stage_dir / "main.py",
+        stage_dir / "core",
+        stage_dir / "daemon",
+        stage_dir / "ui",
+        stage_dir / "auth",
+        stage_dir / "downloader",
+        stage_dir / "network",
+        stage_dir / "scraper",
+        stage_dir / "system",
+        stage_dir / "runtime" / "Lib" / "site-packages",
+    ]
+    existing = [str(p) for p in targets if p.exists()]
+    if not existing:
+        return
+    print("[4/6] Precompiling Python bytecode (.pyc) for instant cold start ...")
+    subprocess.run(
+        [str(py_exe), "-m", "compileall", "-q", "-j", "0", *existing],
+        cwd=str(stage_dir),
+        check=False,
+    )
+
+
 def copy_project_files() -> None:
     print("[4/6] Copying yt-dlp-wrapper v2 files ...")
     for item in PROJECT_ROOT.iterdir():
@@ -302,6 +365,8 @@ def copy_project_files() -> None:
             shutil.copy2(item, dst)
 
     build_native_launcher(STAGE_DIR)
+    build_native_wv2host(STAGE_DIR)
+    precompile_stage_bytecode(STAGE_DIR)
 
     readme = (
         "yt-dlp-wrapper v2 (Portable)\r\n"
@@ -323,6 +388,8 @@ def verify_stage(stage_dir: Path) -> None:
         stage_dir / "yt-dlp-wrapper.exe",
         stage_dir / "main.py",
         stage_dir / "core" / "version.py",
+        stage_dir / "ui" / "_wv2host.dll",
+        stage_dir / "ui" / "WebView2Loader.dll",
         stage_dir / "runtime" / "pythonw.exe",
         stage_dir / "runtime" / "python.exe",
         stage_dir / "runtime" / "pythonw.exe.config",
@@ -344,12 +411,27 @@ def verify_stage(stage_dir: Path) -> None:
     if bad_imports:
         raise RuntimeError(f"Launcher links unexpected non-system DLLs: {bad_imports}")
 
+    host_imports = _read_pe_imports(stage_dir / "ui" / "_wv2host.dll")
+    allowed_host = {
+        "kernel32.dll", "user32.dll", "gdi32.dll", "ole32.dll",
+        "shell32.dll", "dwmapi.dll", "msvcrt.dll", "ucrtbase.dll",
+    }
+    bad_host_imports = [
+        dll for dll in host_imports
+        if dll not in allowed_host and not dll.startswith("api-ms-win-crt-")
+    ]
+    if bad_host_imports:
+        raise RuntimeError(f"_wv2host.dll links unexpected non-system DLLs: {bad_host_imports}")
+
     py_exe = stage_dir / "runtime" / "python.exe"
     probe = subprocess.run(
         [
             str(py_exe),
             "-c",
-            "import webview, webview.platforms.winforms, core.version; print(core.version.APP_VERSION)",
+            "import sys, ui.native_webview, ui.window, core.version; "
+            "assert 'webview' not in sys.modules and 'clr' not in sys.modules; "
+            "ui.native_webview.get_wv2_dll(); "
+            "print(core.version.APP_VERSION)",
         ],
         cwd=str(stage_dir),
         capture_output=True,
@@ -361,7 +443,7 @@ def verify_stage(stage_dir: Path) -> None:
             f"Embedded runtime smoke test failed (rc={probe.returncode}):\n"
             f"stdout={probe.stdout!r}\nstderr={probe.stderr!r}"
         )
-    print(f"      OK (launcher imports: {len(exe_imports)} system DLLs, runtime v{probe.stdout.strip()})")
+    print(f"      OK (launcher imports: {len(exe_imports)}, _wv2host imports: {len(host_imports)}, runtime v{probe.stdout.strip()})")
 
 
 def pack_zip() -> Path:

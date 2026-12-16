@@ -2,9 +2,9 @@
 """
 ui/file_dialog.py
 Zero-tkinter native Windows file/folder dialogs:
-- Prefers pywebview native dialogs (window.create_file_dialog) when window is available.
+- Prefers modern Windows IFileOpenDialog / IFileSaveDialog via ui/_wv2host.dll.
 - Falls back to pure Win32 ctypes (shell32 SHBrowseForFolderW / comdlg32 GetSaveFileNameW / GetOpenFileNameW).
-Never imports tkinter or Tcl/Tk.
+Never imports tkinter, Tcl/Tk, or pywebview.
 """
 
 from __future__ import annotations
@@ -16,24 +16,33 @@ from pathlib import Path
 from typing import Optional, Any
 
 
+def _resolve_owner_hwnd(window: Optional[Any]) -> int:
+    if window is None:
+        return 0
+    try:
+        return int(getattr(window, "hwnd", 0) or 0)
+    except Exception:
+        return 0
+
+
 def choose_directory_dialog(
     title: str = "Выберите папку для сохранения",
     initial_dir: Optional[str] = None,
     window: Optional[Any] = None,
 ) -> Optional[Path]:
-    """Opens native folder picker without tkinter."""
-    if window is not None and hasattr(window, "create_file_dialog"):
-        try:
-            import webview
-            res = window.create_file_dialog(webview.FOLDER_DIALOG, directory=initial_dir or "")
-            if res and len(res) > 0:
-                return Path(res[0])
-            return None
-        except Exception:
-            pass
-
+    """Opens modern native folder picker without tkinter or pywebview."""
     if sys.platform != "win32":
         return None
+
+    try:
+        from ui.native_webview import native_pick_folder
+        return native_pick_folder(
+            owner_hwnd=_resolve_owner_hwnd(window),
+            title=title,
+            initial_dir=initial_dir,
+        )
+    except Exception:
+        pass
 
     try:
         shell32 = ctypes.windll.shell32
@@ -84,26 +93,19 @@ def save_file_dialog(
     initial_dir: Optional[str] = None,
     window: Optional[Any] = None,
 ) -> Optional[Path]:
-    """Opens native Save File dialog without tkinter."""
-    if window is not None and hasattr(window, "create_file_dialog"):
-        try:
-            import webview
-            res = window.create_file_dialog(
-                webview.SAVE_DIALOG,
-                directory=initial_dir or "",
-                save_filename=default_filename,
-                file_types=("Текстовые файлы (*.txt)", "Все файлы (*.*)"),
-            )
-            if isinstance(res, (list, tuple)):
-                return Path(res[0]) if res else None
-            if isinstance(res, str) and res:
-                return Path(res)
-            return None
-        except Exception:
-            pass
-
+    """Opens native Save File dialog without tkinter or pywebview."""
     if sys.platform != "win32":
         return None
+    try:
+        from ui.native_webview import native_save_file
+        return native_save_file(
+            owner_hwnd=_resolve_owner_hwnd(window),
+            title=title,
+            initial_dir=initial_dir,
+            default_filename=default_filename,
+        )
+    except Exception:
+        pass
     return _win32_file_dialog(is_save=True, title=title, default_filename=default_filename, initial_dir=initial_dir)
 
 
@@ -112,24 +114,18 @@ def open_file_dialog(
     initial_dir: Optional[str] = None,
     window: Optional[Any] = None,
 ) -> Optional[Path]:
-    """Opens native Open File dialog without tkinter."""
-    if window is not None and hasattr(window, "create_file_dialog"):
-        try:
-            import webview
-            res = window.create_file_dialog(
-                webview.OPEN_DIALOG,
-                directory=initial_dir or "",
-                allow_multiple=False,
-                file_types=("Текстовые/YAML/JSON (*.txt;*.yaml;*.yml;*.json)", "Все файлы (*.*)"),
-            )
-            if res and len(res) > 0:
-                return Path(res[0])
-            return None
-        except Exception:
-            pass
-
+    """Opens native Open File dialog without tkinter or pywebview."""
     if sys.platform != "win32":
         return None
+    try:
+        from ui.native_webview import native_open_file
+        return native_open_file(
+            owner_hwnd=_resolve_owner_hwnd(window),
+            title=title,
+            initial_dir=initial_dir,
+        )
+    except Exception:
+        pass
     return _win32_file_dialog(is_save=False, title=title, default_filename="", initial_dir=initial_dir)
 
 

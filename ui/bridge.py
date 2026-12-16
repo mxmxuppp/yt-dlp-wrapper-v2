@@ -22,7 +22,7 @@ import ctypes
 import threading
 import subprocess
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, TYPE_CHECKING
 
 from core.config import (
     DEFAULT_CONFIG,
@@ -45,14 +45,6 @@ from core.config import (
     get_video_audio_codec,
     set_video_audio_codec,
 )
-from core.sponsorblock import fetch_sponsorblock_segments
-from core.stream_parser import StreamParser, ParsedStreamSummary, UIStreamOption, format_duration
-from core.history import (
-    add_history_entry,
-    load_history,
-    delete_history_entry as _delete_history_entry,
-    clear_history as _clear_history,
-)
 from daemon.clipboard_engine import (
     get_clipboard_text_win32,
     set_clipboard_text_win32,
@@ -62,10 +54,13 @@ from ui.filters import filter_media_url, FilterResult
 from ui.file_dialog import choose_directory_dialog, save_file_dialog, open_file_dialog
 from ui.daemon_client import DaemonClient, RemoteProxyAdapter, RemoteCookieAdapter
 from ui.window_animator import WindowHeightAnimator, WindowFadeAnimator
-from scraper.pipeline import ScraperPipeline
-from scraper.models import ScrapeResult, MediaMetadata
-from downloader import Downloader, DownloadProgress
 from system import windows_integration as win_int
+
+if TYPE_CHECKING:
+    from core.stream_parser import ParsedStreamSummary, UIStreamOption
+    from scraper.pipeline import ScraperPipeline
+    from scraper.models import ScrapeResult, MediaMetadata
+    from downloader import Downloader, DownloadProgress
 
 
 def _format_subscription_display(raw_addr: str, source_type: str) -> str:
@@ -120,16 +115,10 @@ class WebBridge:
         self._idle_exit_timer: Optional[threading.Timer] = None
         self._idle_exit_seconds: float = 20.0
 
-        # Single reusable pipeline & downloader for UI lifetime
-        self._pipeline = ScraperPipeline(
-            proxy_manager=self._proxy_adapter,
-            cookie_manager=self._cookie_adapter,
-        )
-        self._downloader = Downloader(
-            config=self._config,
-            proxy_provider=self._proxy_adapter,
-            cookie_provider=self._cookie_adapter,
-        )
+        # Lazy-initialized reusable pipeline & downloader (avoids importing heavy modules before window appears)
+        self._pipeline_inst: Optional[ScraperPipeline] = None
+        self._downloader_inst: Optional[Downloader] = None
+        self._lazy_lock = threading.Lock()
 
         # Scrape state with honest cancellation
         self._scrape_lock = threading.Lock()
@@ -146,6 +135,49 @@ class WebBridge:
         self._active_download_cancel: Optional[threading.Event] = None
         self._is_downloading: bool = False
         self._last_download_result: Optional[Any] = None
+
+    @property
+    def _pipeline(self) -> "ScraperPipeline":
+        inst = self._pipeline_inst
+        if inst is None:
+            with self._lazy_lock:
+                inst = self._pipeline_inst
+                if inst is None:
+                    from scraper.pipeline import ScraperPipeline
+                    inst = ScraperPipeline(
+                        proxy_manager=self._proxy_adapter,
+                        cookie_manager=self._cookie_adapter,
+                    )
+                    self._pipeline_inst = inst
+        return inst
+
+    @_pipeline.setter
+    def _pipeline(self, val: Optional["ScraperPipeline"]) -> None:
+        self._pipeline_inst = val
+
+    @property
+    def _downloader(self) -> "Downloader":
+        inst = self._downloader_inst
+        if inst is None:
+            with self._lazy_lock:
+                inst = self._downloader_inst
+                if inst is None:
+                    from downloader import Downloader
+                    inst = Downloader(
+                        config=self._config,
+                        proxy_provider=self._proxy_adapter,
+                        cookie_provider=self._cookie_adapter,
+                    )
+                    self._downloader_inst = inst
+        return inst
+
+    @_downloader.setter
+    def _downloader(self, val: Optional["Downloader"]) -> None:
+        self._downloader_inst = val
+
+    def _sync_downloader_config(self) -> None:
+        if self._downloader_inst is not None:
+            self._downloader_inst.update_config(self._config)
 
     def _resolve_initial_dir(self) -> str:
         last_d = self._config.get("last_directory")
@@ -284,12 +316,13 @@ class WebBridge:
             if not self._is_downloading:
                 self._last_download_result = None
         try:
-            if self._pipeline and hasattr(self._pipeline, "cache"):
-                self._pipeline.cache.clear()
+            if self._pipeline_inst is not None and hasattr(self._pipeline_inst, "cache"):
+                self._pipeline_inst.cache.clear()
         except Exception:
             pass
         try:
-            self._downloader.shutdown()
+            if self._downloader_inst is not None:
+                self._downloader_inst.shutdown()
         except Exception:
             pass
         try:
@@ -399,11 +432,13 @@ class WebBridge:
         self.cancel_scrape()
         self.cancel_download()
         try:
-            self._pipeline.close()
+            if self._pipeline_inst is not None:
+                self._pipeline_inst.close()
         except Exception:
             pass
         try:
-            self._downloader.shutdown()
+            if self._downloader_inst is not None:
+                self._downloader_inst.shutdown()
         except Exception:
             pass
         if sys.platform == "win32" and self._hwnd:
@@ -595,6 +630,7 @@ class WebBridge:
         dur = None
         if self._last_summary and self._last_summary.media_id == vid and self._last_summary.duration_seconds > 0:
             dur = float(self._last_summary.duration_seconds)
+        from core.sponsorblock import fetch_sponsorblock_segments
         segments = fetch_sponsorblock_segments(vid, proxy_url=proxy_url, duration=dur, timeout=3.5)
         return {"success": True, "video_id": vid, "segments": segments}
 
@@ -706,7 +742,7 @@ class WebBridge:
             cur = bool(self._config.get(key, key != "download_subs"))
             self._config[key] = not cur
             save_app_config({key: self._config[key]})
-            self._downloader.update_config(self._config)
+            self._sync_downloader_config()
         return self.get_postprocess_state()
 
     def set_sub_langs(self, langs_str: str) -> Dict[str, Any]:
@@ -715,7 +751,7 @@ class WebBridge:
             if langs:
                 self._config["sub_langs"] = langs
                 save_app_config({"sub_langs": langs})
-                self._downloader.update_config(self._config)
+                self._sync_downloader_config()
         return self.get_postprocess_state()
 
     # --- 2. Download Settings ---
@@ -742,7 +778,7 @@ class WebBridge:
         nxt = SUPPORTED_VIDEO_CONTAINERS[(idx + 1) % len(SUPPORTED_VIDEO_CONTAINERS)]
         self._config["default_video_format"] = nxt
         save_app_config({"default_video_format": nxt})
-        self._downloader.update_config(self._config)
+        self._sync_downloader_config()
         return self.get_download_settings_state()
 
     def cycle_video_audio_codec(self) -> Dict[str, Any]:
@@ -753,7 +789,7 @@ class WebBridge:
         nxt = allowed[(idx + 1) % len(allowed)]
         set_video_audio_codec(nxt, container=cur_v, config=self._config)
         save_app_config({"video_audio_codecs": self._config["video_audio_codecs"]})
-        self._downloader.update_config(self._config)
+        self._sync_downloader_config()
         return self.get_download_settings_state()
 
     def cycle_audio_format(self) -> Dict[str, Any]:
@@ -765,7 +801,7 @@ class WebBridge:
         nxt = order[(idx + 1) % len(order)]
         self._config["default_audio_format"] = nxt
         save_app_config({"default_audio_format": nxt})
-        self._downloader.update_config(self._config)
+        self._sync_downloader_config()
         return self.get_download_settings_state()
 
     def cycle_mp3_quality(self) -> Dict[str, Any]:
@@ -774,13 +810,13 @@ class WebBridge:
         nxt = MP3_QUALITY_ORDER[(idx + 1) % len(MP3_QUALITY_ORDER)]
         self._config["mp3_quality"] = nxt
         save_app_config({"mp3_quality": nxt})
-        self._downloader.update_config(self._config)
+        self._sync_downloader_config()
         return self.get_download_settings_state()
 
     def toggle_no_overwrites(self) -> Dict[str, Any]:
         self._config["no_overwrites"] = not bool(self._config.get("no_overwrites", True))
         save_app_config({"no_overwrites": self._config["no_overwrites"]})
-        self._downloader.update_config(self._config)
+        self._sync_downloader_config()
         return self.get_download_settings_state()
 
     def toggle_copy_to_clipboard_after_download(self) -> Dict[str, Any]:
@@ -809,7 +845,7 @@ class WebBridge:
         nxt = frags[(idx + 1) % len(frags)]
         self._config["concurrent_fragments"] = nxt
         save_app_config({"concurrent_fragments": nxt})
-        self._downloader.update_config(self._config)
+        self._sync_downloader_config()
         return self.get_download_settings_state()
 
     def set_filename_template(self, tmpl_type: str, val: str) -> Dict[str, Any]:
@@ -817,7 +853,7 @@ class WebBridge:
         clean = (val or "").strip()
         self._config[key] = DEFAULT_CONFIG[key] if (not clean or clean.upper() == "D") else clean
         save_app_config({key: self._config[key]})
-        self._downloader.update_config(self._config)
+        self._sync_downloader_config()
         return self.get_download_settings_state()
 
     # --- 3. Proxy Settings (100% delegated to Daemon via Named Pipe) ---
@@ -1407,7 +1443,7 @@ class WebBridge:
 
         self._daemon_client.call("RESET_STATE", timeout_ms=4000)
         self._config = load_app_config()
-        self._downloader.update_config(self._config)
+        self._sync_downloader_config()
         self._current_dir = self._resolve_initial_dir()
         self._last_download_result = None
         self.notify_status_update()
@@ -1624,13 +1660,16 @@ class WebBridge:
     # --- Download History (Compressed in Registry) ---
 
     def get_history(self) -> List[Dict[str, Any]]:
+        from core.history import load_history
         return load_history(check_exists=True)
 
     def delete_history_entry(self, entry_id: str) -> Dict[str, Any]:
+        from core.history import delete_history_entry as _delete_history_entry, load_history
         ok = _delete_history_entry(entry_id)
         return {"success": ok, "entries": load_history(check_exists=True)}
 
     def clear_history(self) -> Dict[str, Any]:
+        from core.history import clear_history as _clear_history
         _clear_history()
         return {"success": True, "entries": []}
 
@@ -1658,6 +1697,7 @@ class WebBridge:
             cached_dict = self._daemon_client.get_metadata(f_res.clean_url)
             if cached_dict:
                 try:
+                    from scraper.models import MediaMetadata, ScrapeResult
                     cached_meta = MediaMetadata.from_dict(cached_dict)
                     if cached_meta.has_rich_formats:
                         scrape_res = ScrapeResult(success=True, data=cached_meta, cached=True)
@@ -1675,6 +1715,7 @@ class WebBridge:
             if not scrape_res.success or not scrape_res.data:
                 return {"success": False, "scrape_id": my_id, "error": scrape_res.error or "Не удалось получить метаданные"}
 
+            from core.stream_parser import StreamParser
             summary = StreamParser.parse(scrape_res.data, config=self._config)
 
             with self._scrape_lock:
@@ -1829,6 +1870,7 @@ class WebBridge:
                 if (parsed_trim_start and parsed_trim_start > 0.25) or (
                     parsed_trim_end is not None and dur > 0 and (dur - parsed_trim_end) > 0.25
                 ):
+                    from core.stream_parser import format_duration
                     s_lbl = format_duration(int(round(parsed_trim_start or 0)))
                     e_lbl = format_duration(int(round(parsed_trim_end if parsed_trim_end is not None else dur)))
                     badges.append(f"{s_lbl}–{e_lbl}")
@@ -1937,6 +1979,7 @@ class WebBridge:
                 if self._config.get("copy_to_clipboard_after_download", False):
                     copied_to_clipboard = copy_files_to_clipboard_win32(completed_filepath)
                 try:
+                    from core.history import add_history_entry
                     s_data = scrape_res.data if (scrape_res and scrape_res.data) else None
                     add_history_entry(
                         title=(self._last_summary.title if self._last_summary else "") or (s_data.title if s_data else "") or Path(completed_filepath).stem,
@@ -2037,6 +2080,7 @@ class WebBridge:
                 else False
             )
             try:
+                from core.history import add_history_entry
                 sz = out_path.stat().st_size if out_path.is_file() else 0
                 add_history_entry(
                     title=title,

@@ -10,6 +10,7 @@ Single reusable Downloader instance for YouTube & YouTube Music.
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
 import threading
@@ -139,9 +140,10 @@ class Downloader:
                 meta_duration = float(getattr(metadata, "duration") or 0)
 
         needs_cut = has_effective_trim_or_cut(meta_duration, trim_start, trim_end, cut_segments)
+        kept_intervals: Optional[List[Tuple[float, float]]] = None
         if needs_cut and (meta_duration or trim_end is not None):
             try:
-                compute_kept_intervals(meta_duration, trim_start, trim_end, cut_segments)
+                kept_intervals = compute_kept_intervals(meta_duration, trim_start, trim_end, cut_segments)
             except ValueError as e:
                 tracker.emit(DownloadProgress(status=DownloadStatus.ERROR, step_description=str(e)))
                 return DownloadResult(success=False, error_message=str(e), elapsed_seconds=0.0)
@@ -247,6 +249,15 @@ class Downloader:
                     **({"strip_ytm_topic": True} if service_name == "youtube_music" else {}),
                     "progress_tracker": tracker,
                     "defer_faststart": needs_cut,
+                    **(
+                        {
+                            "range_kept_intervals": list(kept_intervals),
+                            "range_sliced_files": set(),
+                            "range_cut_applied_files": set(),
+                        }
+                        if kept_intervals
+                        else {}
+                    ),
                 },
                 cancel_event=c_event,
             )
@@ -396,6 +407,10 @@ class Downloader:
             for attempt in range(1, max_attempts + 1):
                 if c_event.is_set():
                     raise DownloadCancelledError("Загрузка отменена")
+                if isinstance(current_opts.get("range_sliced_files"), set):
+                    current_opts["range_sliced_files"].clear()
+                if isinstance(current_opts.get("range_cut_applied_files"), set):
+                    current_opts["range_cut_applied_files"].clear()
                 dl_attempt_t0 = time.time()
                 try:
                     info, warnings = _execute_with_opts(current_opts, use_pre_extracted=(attempt == 1))
@@ -524,22 +539,27 @@ class Downloader:
 
             eff_duration = meta_duration or (float(info.get("duration") or 0) or None)
             if has_effective_trim_or_cut(eff_duration, trim_start, trim_end, cut_segments):
-                cut_label = (
-                    "Обрезка отрезка и вырезка SponsorBlock"
-                    if cut_segments
-                    else "Обрезка медиафайла по таймкодам"
-                )
-                tracker.emit(DownloadProgress(status=DownloadStatus.PROCESSING, percentage=96.5, step_description=cut_label))
-                for mf in produced:
-                    cut_and_trim_media_file(
-                        input_path=mf,
-                        trim_start=trim_start,
-                        trim_end=trim_end,
-                        cut_segments=cut_segments,
-                        duration=eff_duration,
-                        staging_dir=staging_dir,
-                        cancel_event=c_event,
+                range_cut_done = current_opts.get("range_cut_applied_files") or set()
+                range_sliced_set = current_opts.get("range_sliced_files") or set()
+                pending_cut = [mf for mf in produced if os.path.abspath(str(mf)) not in range_cut_done]
+                if pending_cut:
+                    cut_label = (
+                        "Обрезка отрезка и вырезка SponsorBlock"
+                        if cut_segments
+                        else "Обрезка медиафайла по таймкодам"
                     )
+                    tracker.emit(DownloadProgress(status=DownloadStatus.PROCESSING, percentage=96.5, step_description=cut_label))
+                    for mf in pending_cut:
+                        cut_and_trim_media_file(
+                            input_path=mf,
+                            trim_start=trim_start,
+                            trim_end=trim_end,
+                            cut_segments=cut_segments,
+                            duration=eff_duration,
+                            staging_dir=staging_dir,
+                            cancel_event=c_event,
+                            seek_timestamp=(os.path.abspath(str(mf)) in range_sliced_set),
+                        )
 
             tracker.emit(DownloadProgress(status=DownloadStatus.FINALIZING, percentage=98.5, step_description="Перенос файлов"))
 

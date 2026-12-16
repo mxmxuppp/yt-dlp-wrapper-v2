@@ -42,9 +42,14 @@ class DaemonClient:
         return cls(pipe_name).ping(timeout_ms=300)
 
     @classmethod
-    def ensure_daemon_running(cls, verbose: bool = False, pipe_name: str = DAEMON_PIPE_NAME) -> bool:
+    def ensure_daemon_running(
+        cls,
+        verbose: bool = False,
+        pipe_name: str = DAEMON_PIPE_NAME,
+        wait: bool = True,
+    ) -> bool:
         client = cls(pipe_name)
-        if client.ping(timeout_ms=250):
+        if client.ping(timeout_ms=120 if not wait else 250):
             return True
 
         silent_py = get_target_silent_executable()
@@ -58,6 +63,9 @@ class DaemonClient:
             subprocess.Popen(cmd, cwd=str(get_project_root()), creationflags=creationflags)
         except Exception:
             return False
+
+        if not wait:
+            return True
 
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:

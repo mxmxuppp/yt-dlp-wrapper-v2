@@ -11,7 +11,7 @@ import time
 import json
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 WINDOWS_CHAR_SUBSTITUTES: Dict[str, str] = {
     "/": "∕",
@@ -100,6 +100,8 @@ class StreamFormat:
     audio_track_id: Optional[str] = None
     audio_track_name: Optional[str] = None
     is_default_audio: bool = False
+    init_range: Optional[Tuple[int, int]] = None
+    index_range: Optional[Tuple[int, int]] = None
 
     @property
     def is_audio_only(self) -> bool:
@@ -145,6 +147,10 @@ class StreamFormat:
             d["format_note"] = f"{cur_note} [{self.audio_track_name}]".strip() if cur_note else self.audio_track_name
         if self.http_headers:
             d["http_headers"] = dict(self.http_headers)
+        if self.init_range and len(self.init_range) == 2:
+            d["init_range"] = [int(self.init_range[0]), int(self.init_range[1])]
+        if self.index_range and len(self.index_range) == 2:
+            d["index_range"] = [int(self.index_range[0]), int(self.index_range[1])]
         return d
 
     def to_dict(self) -> Dict[str, Any]:
@@ -169,6 +175,8 @@ class StreamFormat:
             "audio_track_id": self.audio_track_id,
             "audio_track_name": self.audio_track_name,
             "is_default_audio": self.is_default_audio,
+            "init_range": list(self.init_range) if self.init_range else None,
+            "index_range": list(self.index_range) if self.index_range else None,
         }
 
     @classmethod
@@ -184,6 +192,23 @@ class StreamFormat:
             filesize = int(fs) if fs is not None else None
         except (ValueError, TypeError):
             filesize = None
+        def _parse_byte_range(raw_val: Any) -> Optional[Tuple[int, int]]:
+            if isinstance(raw_val, (list, tuple)) and len(raw_val) == 2:
+                try:
+                    a, b = int(raw_val[0]), int(raw_val[1])
+                    if a >= 0 and b >= a:
+                        return (a, b)
+                except (ValueError, TypeError):
+                    return None
+            if isinstance(raw_val, dict) and "start" in raw_val and "end" in raw_val:
+                try:
+                    a, b = int(raw_val["start"]), int(raw_val["end"])
+                    if a >= 0 and b >= a:
+                        return (a, b)
+                except (ValueError, TypeError):
+                    return None
+            return None
+
         return cls(
             format_id=str(d.get("format_id", "")),
             url=str(d.get("url", "")),
@@ -205,6 +230,8 @@ class StreamFormat:
             audio_track_id=d.get("audio_track_id"),
             audio_track_name=d.get("audio_track_name"),
             is_default_audio=bool(d.get("is_default_audio", False)),
+            init_range=_parse_byte_range(d.get("init_range") or d.get("initRange")),
+            index_range=_parse_byte_range(d.get("index_range") or d.get("indexRange")),
         )
 
 

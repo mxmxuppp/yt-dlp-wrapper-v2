@@ -16,7 +16,6 @@ from __future__ import annotations
 import os
 import sys
 import logging
-import traceback
 from pathlib import Path
 
 # 0. Instant isolated worker intercepts BEFORE any heavy imports
@@ -238,9 +237,6 @@ def main() -> None:
     args = sys.argv[1:]
     is_daemon_mode = ("--daemon" in args or "--autostart" in args)
     _configure_logging(is_daemon=is_daemon_mode)
-    unblocked = unblock_motw_files(_PROJECT_ROOT)
-    if unblocked:
-        logging.getLogger("main").info("Снята метка Zone.Identifier с %d файлов", unblocked)
 
     if "--version" in args:
         from core.version import APP_VERSION
@@ -265,6 +261,19 @@ def main() -> None:
             "  --create-shortcut / --status-integration\n"
         )
         return
+
+    if is_daemon_mode:
+        unblocked = unblock_motw_files(_PROJECT_ROOT)
+        if unblocked:
+            logging.getLogger("main").info("Снята метка Zone.Identifier с %d файлов", unblocked)
+    else:
+        import threading
+        threading.Thread(
+            target=unblock_motw_files,
+            args=(_PROJECT_ROOT,),
+            name="UnblockMotwBg",
+            daemon=True,
+        ).start()
 
     from core.tracer import check_and_apply_verbose_args, is_verbose
     check_and_apply_verbose_args(args)
@@ -299,10 +308,10 @@ def main() -> None:
                 daemon.stop()
         os._exit(0)
 
-    # UI process: add local yt-dlp & quickjs paths, then launch Edge WebView2 TUI
+    # UI process: add local yt-dlp & quickjs paths, then launch native Edge WebView2 TUI
     ensure_local_ytdlp_in_path()
     from ui.window import run_web_app
-    run_web_app(args)
+    run_web_app(args, skip_ipc_wake=(sys.platform == "win32"))
 
 
 if __name__ == "__main__":
@@ -315,6 +324,7 @@ if __name__ == "__main__":
     except BaseException as _fatal_exc:
         _is_silent = (not _HAS_CONSOLE) or sys.executable.lower().endswith("pythonw.exe")
         if not _is_silent:
+            import traceback
             traceback.print_exc()
         report_fatal_error(_fatal_exc, sys.argv[1:], show_dialog=_is_silent)
         raise SystemExit(1)

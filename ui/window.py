@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 r"""
 ui/window.py
-Edge WebView2 window controller for yt-dlp-wrapper v2:
-- Pure black Windows 11 native titlebar (no conflicting Mica on opaque #0C0C0C).
-- Closing [X] hides window (SW_HIDE) + trims Python & msedgewebview2.exe working sets (0-15ms reopen).
+Native Win32 + Edge WebView2 window controller for yt-dlp-wrapper v2 (zero .NET / pywebview):
+- Pure black Windows 11 native titlebar applied before ShowWindow (zero white flash).
+- Closing [X] hides window (SW_HIDE) + suspends WebView2 + trims Python & msedgewebview2.exe working sets.
 - Full exit via QUIT command over Named Pipe (\\.\pipe\yt_dlp_wrapper_ui) from Tray "Закрыть".
 - Receives --url, --open-dir, --settings, --mode, --shift both at cold start and via Named Pipe wake.
 """
@@ -19,8 +19,8 @@ import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
-os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-    "--disable-features=Translate,OptimizationHints,MediaRouter "
+WEBVIEW2_BROWSER_ARGS = (
+    "--disable-features=Translate,OptimizationHints,MediaRouter,ElasticOverscroll "
     "--disable-background-networking "
     "--disable-component-update "
     "--disable-extensions "
@@ -29,6 +29,7 @@ os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
     "--disable-crash-reporter "
     "--no-first-run "
     "--no-default-browser-check "
+    "--no-proxy-server "
     "--disable-gpu "
     "--disable-gpu-compositing "
     "--renderer-process-limit=1 "
@@ -37,25 +38,11 @@ os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
     "--disable-gpu-shader-disk-cache "
     "--disk-cache-size=1"
 )
-
-for _log in ("pywebview", "webview", "clr", "pythonnet", "Microsoft.Web.WebView2"):
-    logging.getLogger(_log).setLevel(logging.CRITICAL)
+os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = WEBVIEW2_BROWSER_ARGS
 
 if sys.platform == "win32":
     try:
         ctypes.windll.kernel32.FreeConsole()
-    except Exception:
-        pass
-
-import webview
-import webview.platforms.winforms as wf
-
-if sys.platform == "win32":
-    try:
-        wf.WinForms.Application.SetUnhandledExceptionMode(wf.WinForms.UnhandledExceptionMode.CatchException)
-        wf.WinForms.Application.ThreadException += lambda s, e: None
-        import System
-        System.AppDomain.CurrentDomain.UnhandledException += lambda s, e: None
     except Exception:
         pass
 
@@ -64,6 +51,7 @@ from core.paths import get_ui_profile_dir, cleanup_orphaned_webview_tmp_dirs
 from daemon.pipe_ipc import UI_PIPE_NAME, PipeServer, try_show_existing_ui
 from system.windows_integration import APP_USER_MODEL_ID, get_icon_path
 from ui.daemon_client import DaemonClient
+from ui.native_webview import NativeWebViewWindow
 from ui.bridge import WebBridge
 
 
@@ -161,86 +149,25 @@ def bring_window_to_foreground(hwnd: int, animate_from_hidden: bool = True) -> N
         pass
 
 
-def _get_browser_form(window: Any) -> Any:
-    if sys.platform != "win32" or window is None:
-        return None
-    try:
-        return wf.BrowserView.instances.get(window.uid)
-    except Exception:
-        return None
-
-
 def suspend_webview(window: Any) -> bool:
     """
-    Transitions hidden WebView2 into low-memory suspended state (CoreWebView2.TrySuspendAsync +
-    MemoryUsageTargetLevel.Low) on the WinForms UI thread so renderer/V8 release memory cleanly.
+    Transitions hidden WebView2 into low-memory suspended state (CoreWebView2.TrySuspend +
+    MemoryUsageTargetLevel.Low) on the Win32 UI thread so renderer/V8 release memory cleanly.
     """
-    form = _get_browser_form(window)
-    if form is None:
+    if window is None or not hasattr(window, "suspend"):
         return False
     try:
-        import System
-        from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
-
-        def _do_suspend() -> None:
-            try:
-                wv = getattr(form, "webview", None)
-                core = getattr(wv, "CoreWebView2", None) if wv is not None else None
-                if core is None:
-                    return
-                try:
-                    core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low
-                except Exception:
-                    pass
-                try:
-                    if not core.IsSuspended:
-                        core.TrySuspendAsync()
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
-        if getattr(form, "InvokeRequired", False):
-            form.BeginInvoke(System.Action(_do_suspend))
-        else:
-            _do_suspend()
-        return True
+        return bool(window.suspend())
     except Exception:
         return False
 
 
 def resume_webview(window: Any) -> bool:
-    """Resumes a suspended WebView2 instance synchronously on the WinForms UI thread before showing."""
-    form = _get_browser_form(window)
-    if form is None:
+    """Resumes a suspended WebView2 instance synchronously on the Win32 UI thread before showing."""
+    if window is None or not hasattr(window, "resume"):
         return False
     try:
-        import System
-        from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
-
-        def _do_resume() -> None:
-            try:
-                wv = getattr(form, "webview", None)
-                core = getattr(wv, "CoreWebView2", None) if wv is not None else None
-                if core is None:
-                    return
-                try:
-                    if core.IsSuspended:
-                        core.Resume()
-                except Exception:
-                    pass
-                try:
-                    core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
-        if getattr(form, "InvokeRequired", False):
-            form.Invoke(System.Action(_do_resume))
-        else:
-            _do_resume()
-        return True
+        return bool(window.resume())
     except Exception:
         return False
 
@@ -349,12 +276,12 @@ def parse_ui_args(argv: List[str]) -> Dict[str, Any]:
     }
 
 
-def run_web_app(argv: Optional[List[str]] = None) -> None:
+def run_web_app(argv: Optional[List[str]] = None, *, skip_ipc_wake: bool = False) -> None:
     args = argv if argv is not None else sys.argv[1:]
     parsed = parse_ui_args(args)
 
-    # 1. Fast wake of existing hidden UI window (0-15ms)
-    if try_show_existing_ui(
+    # 1. Fast wake of existing hidden UI window (skip if main.py already checked)
+    if not skip_ipc_wake and try_show_existing_ui(
         url=parsed["url"],
         current_dir=parsed["dir"],
         open_settings=parsed["open_settings"],
@@ -367,8 +294,8 @@ def run_web_app(argv: Optional[List[str]] = None) -> None:
     enable_dpi_awareness()
     set_process_app_user_model_id()
 
-    # 2. Ensure Resident Daemon is alive (in background if needed)
-    DaemonClient.ensure_daemon_running(verbose=("--verbose" in args or "-v" in args))
+    # 2. Ensure Resident Daemon is alive asynchronously so cold window start never stalls
+    DaemonClient.ensure_daemon_running(verbose=("--verbose" in args or "-v" in args), wait=False)
     daemon_client = DaemonClient()
 
     config = load_app_config()
@@ -382,6 +309,8 @@ def run_web_app(argv: Optional[List[str]] = None) -> None:
         current_dir = str(Path(last_d).resolve()) if (last_d and Path(last_d).is_dir()) else str((Path.home() / "Downloads").resolve())
 
     index_html = Path(__file__).parent / "assets" / "index.html"
+    ico = get_icon_path()
+    ui_profile_dir = str(get_ui_profile_dir())
 
     bridge = WebBridge(
         window=None,
@@ -395,35 +324,49 @@ def run_web_app(argv: Optional[List[str]] = None) -> None:
         shift=parsed["shift"],
     )
 
-    window = webview.create_window(
+    window = NativeWebViewWindow(
         title="yt-dlp-wrapper",
         url=str(index_html.resolve()),
         js_api=bridge,
         width=840,
         height=240,
         min_size=(680, 160),
-        frameless=False,
         resizable=True,
-        transparent=False,
-        easy_drag=False,
         background_color="#0C0C0C",
+        user_data_dir=ui_profile_dir,
+        browser_args=WEBVIEW2_BROWSER_ARGS,
+        icon_path=str(ico) if ico else None,
+        debug=False,
     )
     bridge.set_window(window)
 
-    def on_window_ready() -> None:
+    def on_window_shown() -> None:
         try:
-            if sys.platform == "win32":
-                browser_form = wf.BrowserView.instances.get(window.uid)
-                if browser_form:
-                    hwnd = browser_form.Handle.ToInt64()
-                    bridge.set_hwnd(hwnd)
-                    apply_native_console_theme(hwnd)
-                    bring_window_to_foreground(hwnd, animate_from_hidden=False)
+            if sys.platform == "win32" and window.hwnd:
+                bridge.set_hwnd(window.hwnd)
+                apply_native_console_theme(window.hwnd)
+                bring_window_to_foreground(window.hwnd, animate_from_hidden=False)
         except Exception:
             pass
         threading.Timer(1.5, trim_process_memory).start()
 
-    window.events.shown += on_window_ready
+    def on_webview_ready(_bpid: int, hr: int) -> None:
+        if hr < 0:
+            logging.getLogger("ui.window").error("Edge WebView2 failed to initialize: 0x%08X", hr & 0xFFFFFFFF)
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"Не удалось инициализировать Microsoft Edge WebView2 (HRESULT 0x{hr & 0xFFFFFFFF:08X}).\n\n"
+                    "Установи Evergreen WebView2 Runtime с сайта Microsoft.",
+                    "yt-dlp-wrapper — ошибка WebView2",
+                    0x10,
+                )
+            except Exception:
+                pass
+            window.destroy()
+
+    window.events.shown += on_window_shown
+    window.events.ready += on_webview_ready
 
     def on_window_closing() -> bool:
         if not bridge._is_force_exit:
@@ -436,7 +379,7 @@ def run_web_app(argv: Optional[List[str]] = None) -> None:
     def _handle_ui_ipc(msg: Dict[str, Any]) -> Dict[str, Any]:
         cmd = str(msg.get("cmd") or "").upper()
         if cmd == "SHOW":
-            # Reply immediately so Tray/CLI never blocks waiting on WinForms UI/JS eval
+            # Reply immediately so Tray/CLI never blocks waiting on Win32 UI/JS eval
             threading.Thread(
                 target=bridge.show_and_activate,
                 kwargs={
@@ -464,20 +407,13 @@ def run_web_app(argv: Optional[List[str]] = None) -> None:
     ui_pipe_server = PipeServer(pipe_name=UI_PIPE_NAME, handler=_handle_ui_ipc, thread_name="UIPipeServer")
     ui_pipe_server.start()
 
-    ico = get_icon_path()
-    ui_profile_dir = str(get_ui_profile_dir())
     threading.Thread(
         target=cleanup_orphaned_webview_tmp_dirs,
         name="CleanupWebViewTmp",
         daemon=True,
     ).start()
     try:
-        webview.start(
-            debug=False,
-            private_mode=False,
-            storage_path=ui_profile_dir,
-            icon=str(ico) if ico else None,
-        )
+        window.run()
     finally:
         ui_pipe_server.stop()
         os._exit(0)

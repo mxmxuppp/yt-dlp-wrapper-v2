@@ -7,7 +7,7 @@ Zero heavy imports (safe for Daemon, UI, and build scripts).
 
 from __future__ import annotations
 
-APP_VERSION: str = "2.3.0"
+APP_VERSION: str = "2.4.0"
 
 GITHUB_OWNER: str = "mxmxuppp"
 GITHUB_REPO: str = "yt-dlp-wrapper-v2"

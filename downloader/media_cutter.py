@@ -123,14 +123,29 @@ def compute_kept_intervals(
     return kept
 
 
-def _audio_reencode_args_for_ext(ext: str) -> Optional[List[str]]:
+def _audio_reencode_args_for_ext(
+    ext: str,
+    preferred_quality: Optional[object] = None,
+    mp3_preset: Optional[str] = None,
+) -> Optional[List[str]]:
     e = ext.lower().lstrip(".")
     if e == "mp3":
+        raw_q = str(preferred_quality or "").strip()
+        if raw_q.isdigit() and int(raw_q) > 10:
+            return ["-c:a", "libmp3lame", "-b:a", f"{raw_q}k"]
+        if mp3_preset:
+            try:
+                from core.config import get_mp3_lame_args
+                return list(get_mp3_lame_args(mp3_preset))
+            except Exception:
+                pass
         return ["-c:a", "libmp3lame", "-q:a", "0"]
     if e == "opus":
         return ["-c:a", "libopus", "-b:a", "160k"]
     if e in ("m4a", "aac"):
-        return ["-c:a", "aac", "-b:a", "256k"]
+        raw_q = str(preferred_quality or "").strip()
+        br = f"{raw_q}k" if (raw_q.isdigit() and int(raw_q) >= 32) else "256k"
+        return ["-c:a", "aac", "-b:a", br]
     if e == "flac":
         return ["-c:a", "flac", "-compression_level", "2"]
     if e == "wav":
@@ -140,16 +155,31 @@ def _audio_reencode_args_for_ext(ext: str) -> Optional[List[str]]:
     return None
 
 
-def _run_slice_command(src: Path, dst: Path, start: float, end: float, ext: str, for_concat: bool = False) -> bool:
+def _build_seek_args(start: float, end: float, seek_timestamp: bool) -> List[str]:
+    if seek_timestamp:
+        dur = max(0.05, float(end) - float(start))
+        return ["-seek_timestamp", "1", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}"]
+    return ["-ss", f"{start:.3f}", "-to", f"{end:.3f}"]
+
+
+def _run_slice_command(
+    src: Path,
+    dst: Path,
+    start: float,
+    end: float,
+    ext: str,
+    for_concat: bool = False,
+    seek_timestamp: bool = False,
+) -> bool:
     """Extracts a single [start, end] slice using stream-copy first, falling back to audio re-encode if needed."""
     is_mp4_like = ext in (".mp4", ".m4a", ".mov")
+    seek_args = _build_seek_args(start, end, seek_timestamp)
     # For concat parts (or MP4 with attached_pic/data chapter tracks), map only primary A/V streams
     # so FFmpeg's concat demuxer never chokes on 0-packet data streams or single-frame cover pics.
     if for_concat or is_mp4_like:
         cmd = [
             "-y", "-loglevel", "error",
-            "-ss", f"{start:.3f}",
-            "-to", f"{end:.3f}",
+            *seek_args,
             "-i", str(src),
             "-map", "0:v:0?",
             "-map", "0:a?",
@@ -162,8 +192,7 @@ def _run_slice_command(src: Path, dst: Path, start: float, end: float, ext: str,
     else:
         cmd = [
             "-y", "-loglevel", "error",
-            "-ss", f"{start:.3f}",
-            "-to", f"{end:.3f}",
+            *seek_args,
             "-i", str(src),
             "-map", "0",
             "-map_metadata", "0",
@@ -181,8 +210,7 @@ def _run_slice_command(src: Path, dst: Path, start: float, end: float, ext: str,
     # Fallback without attached pic / subtitle map if an extra stream prevented copy muxing
     cmd_no_cover = [
         "-y", "-loglevel", "error",
-        "-ss", f"{start:.3f}",
-        "-to", f"{end:.3f}",
+        *seek_args,
         "-i", str(src),
         "-map", "0:v:0?",
         "-map", "0:a?",
@@ -205,12 +233,12 @@ def _run_slice_command(src: Path, dst: Path, start: float, end: float, ext: str,
     if reenc is not None:
         cmd_re = [
             "-y",
-            "-ss", f"{start:.3f}",
-            "-to", f"{end:.3f}",
+            *seek_args,
             "-i", str(src),
             "-vn",
             "-map_metadata", "0",
             *reenc,
+            "-avoid_negative_ts", "make_zero",
         ]
         if ext == ".m4a":
             cmd_re += ["-movflags", "+faststart"]
@@ -224,6 +252,132 @@ def _run_slice_command(src: Path, dst: Path, start: float, end: float, ext: str,
     return False
 
 
+def cut_range_sliced_audio(
+    src_path: Path,
+    dest_path: Path,
+    target_fmt: str,
+    kept_intervals: Sequence[Tuple[float, float]],
+    src_codec: Optional[str] = None,
+    preferred_quality: Optional[object] = None,
+    mp3_preset: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> bool:
+    """
+    Cuts and converts (or stream-copies) a range-sliced audio file over `kept_intervals`
+    using `-seek_timestamp 1` so only the requested seconds are decoded/transcoded.
+    """
+    if cancel_event and cancel_event.is_set():
+        raise DownloadCancelledError("Загрузка отменена")
+
+    src = Path(src_path)
+    dst = Path(dest_path)
+    if not src.is_file() or src.stat().st_size == 0 or not kept_intervals:
+        return False
+
+    fmt = target_fmt.lower().strip(".")
+    ext = f".{fmt}"
+    reenc = _audio_reencode_args_for_ext(fmt, preferred_quality=preferred_quality, mp3_preset=mp3_preset)
+    can_copy = (
+        (fmt == "opus" and src_codec == "opus")
+        or (fmt in ("m4a", "aac") and src_codec == "aac")
+        or (fmt == "mp3" and src_codec == "mp3")
+        or (fmt == "ogg" and src_codec == "vorbis")
+        or (fmt == "flac" and src_codec == "flac")
+    )
+
+    cores = os.cpu_count() or 2
+    threads = str(max(1, min(cores, int(cores * 0.75))))
+    work_dir = dst.parent
+    run_id = uuid.uuid4().hex[:8]
+    temp_files: List[Path] = []
+    out_tmp = work_dir / f"_raud_out_{run_id}{ext}"
+    temp_files.append(out_tmp)
+
+    def _slice_one(s: float, e: float, out_p: Path, for_concat: bool = False) -> bool:
+        dur = max(0.05, float(e) - float(s))
+        seek = ["-seek_timestamp", "1", "-ss", f"{s:.3f}", "-t", f"{dur:.3f}"]
+        if can_copy:
+            cmd = [
+                "-y", "-loglevel", "error", "-threads", threads,
+                *seek, "-i", str(src), "-vn", "-c:a", "copy", "-avoid_negative_ts", "make_zero",
+            ]
+            if fmt == "m4a" and not for_concat:
+                cmd += ["-movflags", "+faststart"]
+            cmd.append(str(out_p))
+            rc, _, _ = run_ffmpeg_isolated(cmd)
+            if rc == 0 and out_p.is_file() and out_p.stat().st_size > 0:
+                return True
+        if reenc is not None:
+            cmd_re = [
+                "-y", "-loglevel", "error", "-threads", threads,
+                *seek, "-i", str(src), "-vn", *reenc, "-avoid_negative_ts", "make_zero",
+            ]
+            if fmt == "m4a" and not for_concat:
+                cmd_re += ["-movflags", "+faststart"]
+            cmd_re.append(str(out_p))
+            rc2, _, err2 = run_ffmpeg_isolated(cmd_re)
+            if rc2 == 0 and out_p.is_file() and out_p.stat().st_size > 0:
+                return True
+            logger.warning("Range audio extract [%.2f..%.2f] failed (rc=%s): %s", s, e, rc2, (err2 or "")[-240:])
+        return False
+
+    try:
+        if len(kept_intervals) == 1:
+            s, e = kept_intervals[0]
+            if not _slice_one(s, e, out_tmp, for_concat=False):
+                return False
+        else:
+            part_paths: List[Path] = []
+            for idx, (s, e) in enumerate(kept_intervals):
+                if cancel_event and cancel_event.is_set():
+                    raise DownloadCancelledError("Загрузка отменена")
+                part_p = work_dir / f"_raud_part_{run_id}_{idx:03d}{ext}"
+                temp_files.append(part_p)
+                if not _slice_one(s, e, part_p, for_concat=True):
+                    return False
+                part_paths.append(part_p)
+
+            concat_list = work_dir / f"_raud_concat_{run_id}.txt"
+            temp_files.append(concat_list)
+            lines = [f"file '{pp.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for pp in part_paths]
+            concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            cmd_concat = [
+                "-y", "-loglevel", "error", "-threads", threads,
+                "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                "-vn", "-c:a", "copy",
+            ]
+            if fmt == "m4a":
+                cmd_concat += ["-movflags", "+faststart"]
+            cmd_concat.append(str(out_tmp))
+            rc, _, _ = run_ffmpeg_isolated(cmd_concat)
+            if rc != 0 or not out_tmp.is_file() or out_tmp.stat().st_size == 0:
+                if reenc is None:
+                    return False
+                cmd_re = [
+                    "-y", "-loglevel", "error", "-threads", threads,
+                    "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                    "-vn", *reenc,
+                ]
+                if fmt == "m4a":
+                    cmd_re += ["-movflags", "+faststart"]
+                cmd_re.append(str(out_tmp))
+                rc, _, err = run_ffmpeg_isolated(cmd_re)
+                if rc != 0 or not out_tmp.is_file() or out_tmp.stat().st_size == 0:
+                    logger.warning("Range audio concat failed (rc=%s): %s", rc, (err or "")[-240:])
+                    return False
+
+        os.replace(out_tmp, dst)
+        return True
+    finally:
+        for tf in temp_files:
+            try:
+                if tf.exists():
+                    tf.unlink()
+            except Exception:
+                pass
+
+
 def cut_and_trim_media_file(
     input_path: Path,
     trim_start: Optional[float] = None,
@@ -232,6 +386,7 @@ def cut_and_trim_media_file(
     duration: Optional[float] = None,
     staging_dir: Optional[Path] = None,
     cancel_event: Optional[threading.Event] = None,
+    seek_timestamp: bool = False,
 ) -> Path:
     """
     Trims `input_path` to [trim_start, trim_end] and removes any `cut_segments` (SponsorBlock).
@@ -258,7 +413,7 @@ def cut_and_trim_media_file(
     try:
         if len(kept) == 1:
             s, e = kept[0]
-            if not _run_slice_command(src, out_tmp, s, e, ext):
+            if not _run_slice_command(src, out_tmp, s, e, ext, seek_timestamp=seek_timestamp):
                 raise RuntimeError(f"Не удалось обрезать медиафайл до отрезка {s:.1f}–{e:.1f}с")
         else:
             part_paths: List[Path] = []
@@ -267,7 +422,7 @@ def cut_and_trim_media_file(
                     raise DownloadCancelledError("Загрузка отменена")
                 part_p = work_dir / f"_trim_part_{run_id}_{idx:03d}{ext}"
                 temp_files.append(part_p)
-                if not _run_slice_command(src, part_p, s, e, ext, for_concat=True):
+                if not _run_slice_command(src, part_p, s, e, ext, for_concat=True, seek_timestamp=seek_timestamp):
                     raise RuntimeError(f"Не удалось вырезать сегмент #{idx + 1} ({s:.1f}–{e:.1f}с)")
                 part_paths.append(part_p)
 

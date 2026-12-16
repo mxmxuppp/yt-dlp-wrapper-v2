@@ -6,12 +6,8 @@ All ephemeral runtime files (temp, staging, logs) live under %LOCALAPPDATA%\\yt-
 User data (settings, cookies, proxies) lives strictly in Windows Registry.
 """
 
-import json
 import os
 import sys
-import tempfile
-import traceback
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -42,6 +38,7 @@ def get_active_ytdlp_overlay_dir() -> Optional[Path]:
         active_file = overlay_root / "active.json"
         if not active_file.is_file():
             return None
+        import json
         data = json.loads(active_file.read_text(encoding="utf-8"))
         rel_dir = str(data.get("dir") or "").strip()
         if not rel_dir:
@@ -170,11 +167,13 @@ def get_local_install_dir() -> Path:
 
 
 def init_secure_temp_env() -> None:
-    """Redirects TEMP/TMP and tempfile.tempdir to %LOCALAPPDATA%\\yt-dlp-wrapper\\tmp."""
+    """Redirects TEMP/TMP (and tempfile.tempdir if already imported) to %LOCALAPPDATA%\\yt-dlp-wrapper\\tmp."""
     app_tmp = str(get_app_tmp_dir().resolve())
     os.environ["TEMP"] = app_tmp
     os.environ["TMP"] = app_tmp
-    tempfile.tempdir = app_tmp
+    tf = sys.modules.get("tempfile")
+    if tf is not None:
+        tf.tempdir = app_tmp
 
 
 def unblock_motw_files(root: Path) -> int:
@@ -201,6 +200,8 @@ def unblock_motw_files(root: Path) -> int:
             base / "main.py",
             base / "yt-dlp-wrapper.exe",
             base / "runtime" / "pythonw.exe",
+            base / "ui" / "_wv2host.dll",
+            base / "ui" / "WebView2Loader.dll",
             base / "runtime" / "Lib" / "site-packages" / "pythonnet" / "runtime" / "Python.Runtime.dll",
             base / "runtime" / "Lib" / "site-packages" / "webview" / "lib" / "Microsoft.Web.WebView2.Core.dll",
         )
@@ -227,6 +228,9 @@ def unblock_motw_files(root: Path) -> int:
 
 def report_fatal_error(exc: BaseException, args: list[str], *, show_dialog: bool = True) -> Path:
     """Writes unhandled startup/runtime traceback to daemon.log and shows MessageBoxW on silent UI launches."""
+    import traceback
+    from datetime import datetime
+
     tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     try:
         log_path = get_app_tmp_dir() / "daemon.log"
