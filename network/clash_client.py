@@ -37,6 +37,7 @@ class ClashApiClient:
         self._tls = threading.local()
         self._conns_lock = threading.Lock()
         self._conns: Set[http.client.HTTPConnection] = set()
+        self._ping_pool: Optional[ThreadPoolExecutor] = None
 
     def _get_conn(self, timeout: float) -> http.client.HTTPConnection:
         conn: Optional[http.client.HTTPConnection] = getattr(self._tls, "conn", None)
@@ -104,11 +105,31 @@ class ClashApiClient:
             raise last_exc
         raise ConnectionError("Clash API request failed")
 
+    def _get_ping_pool(self) -> ThreadPoolExecutor:
+        pool = self._ping_pool
+        if pool is not None:
+            return pool
+        with self._conns_lock:
+            if self._ping_pool is None:
+                workers = min(32, max(4, self._pool_size * 2))
+                self._ping_pool = ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="ClashPing",
+                )
+            return self._ping_pool
+
     def close(self) -> None:
         with self._conns_lock:
             conns = list(self._conns)
             self._conns.clear()
+            pool = self._ping_pool
+            self._ping_pool = None
         self._tls = threading.local()
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         for conn in conns:
             try:
                 conn.close()
@@ -191,11 +212,17 @@ class ClashApiClient:
         When parallel=False (default), fast-fails on YouTube before testing YTM.
         """
         if parallel:
-            with ThreadPoolExecutor(max_workers=2) as ex:
-                f_yt = ex.submit(self.ping_youtube, node_tag, timeout_ms)
-                f_ytm = ex.submit(self.ping_youtube_music, node_tag, timeout_ms)
-                yt_delay = f_yt.result()
-                ytm_delay = f_ytm.result()
+            # Reuse a persistent worker pool so both threads preserve HTTP keep-alive connections
+            # in self._tls instead of spawning 2 OS threads + 2 fresh TCP sockets per node.
+            pool = self._get_ping_pool()
+            try:
+                f_ytm = pool.submit(self.ping_youtube_music, node_tag, timeout_ms)
+            except RuntimeError:
+                yt_delay = self.ping_youtube(node_tag, timeout_ms=timeout_ms)
+                ytm_delay = self.ping_youtube_music(node_tag, timeout_ms=timeout_ms)
+                return {"youtube": yt_delay, "youtube_music": ytm_delay}
+            yt_delay = self.ping_youtube(node_tag, timeout_ms=timeout_ms)
+            ytm_delay = f_ytm.result()
             return {"youtube": yt_delay, "youtube_music": ytm_delay}
 
         yt_delay = self.ping_youtube(node_tag, timeout_ms=timeout_ms)

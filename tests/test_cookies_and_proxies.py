@@ -1479,3 +1479,192 @@ proxies:
         assert ok and not err and dup is not None
         assert pm.get_custom_proxies_text(dup.id) == pm.get_custom_proxies_text("default")
 
+    def test_supervisor_skips_inactive_profiles_and_applies_failure_backoff(self, isolated_registry: RegistryStore, monkeypatch):
+        from daemon.proxy_supervisor import ProxySupervisor, SYNC_FAIL_BASE_COOLDOWN
+
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        pm.enabled = True
+        pm.get_profile("default").last_synced_ts = int(time.time())  # fresh active profile
+        pm.get_profile("default").nodes = [
+            ProxyNode(tag=f"D-{i}", type="vless", server=f"185.20.1.{i+1}", server_port=443, country="NL", latency_yt=80, latency_ytm=90, available_services=["youtube", "youtube_music"], is_alive=True)
+            for i in range(6)
+        ]
+
+        ok, err, idle_prof = pm.create_profile(
+            name="Idle Backup",
+            source_type="custom",
+            custom_text="https://example.com/list.txt",
+            auto_refresh=True,
+            refresh_interval_min=30,
+        )
+        assert ok and idle_prof is not None, err
+        idle_prof.last_synced_ts = int(time.time()) - 7200  # stale by 2 hours
+
+        sup = ProxySupervisor(proxy_manager=pm)
+        # Inactive profile not bound to download or shared lane MUST NOT trigger background sync
+        assert sup._find_profile_due_for_refresh() is None
+
+        # Binding it to shared lane immediately makes it eligible
+        pm.set_shared_profile(idle_prof.id)
+        due = sup._find_profile_due_for_refresh()
+        assert due is not None and due[0] == idle_prof.id
+
+        # Failed scheduled sync applies backoff so supervisor does not hammer every 30s
+        pm.set_shared_profile(None)
+        pm.get_profile("default").last_synced_ts = int(time.time()) - 7200
+        calls = []
+
+        def fake_sync(**kw):
+            calls.append(kw)
+            return {"success": False, "error": "empty response", "working": 0}
+
+        monkeypatch.setattr(pm, "sync_nodes", fake_sync)
+        due_def = sup._find_profile_due_for_refresh()
+        assert due_def == ("default", "плановое фоновое")
+        sup._spawn_background_refresh("default", "плановое фоновое")
+        assert sup._bg_sync_thread is not None
+        sup._bg_sync_thread.join(timeout=2.0)
+
+        assert len(calls) == 1
+        assert sup._sync_fail_streak_by_profile["default"] == 1
+        assert sup._next_sync_retry_by_profile["default"] >= time.time() + SYNC_FAIL_BASE_COOLDOWN - 5
+        assert sup._find_profile_due_for_refresh() is None
+
+        # Second failure doubles backoff; success resets streak and backoff
+        sup._record_sync_outcome("default", success=False)
+        assert sup._sync_fail_streak_by_profile["default"] == 2
+        assert sup._next_sync_retry_by_profile["default"] >= time.time() + (SYNC_FAIL_BASE_COOLDOWN * 2) - 5
+        sup._record_sync_outcome("default", success=True)
+        assert "default" not in sup._sync_fail_streak_by_profile
+        assert "default" not in sup._next_sync_retry_by_profile
+
+    def test_custom_profile_background_sync_skips_unchanged_content_via_hash(self, isolated_registry: RegistryStore, monkeypatch):
+        from network import proxy_manager as pm_mod
+
+        pm = ProxyManager(store=isolated_registry, auto_start=False)
+        pm.set_custom_proxies_text("https://example.com/sub.txt", profile_id="default")
+        prof = pm.get_profile("default")
+        prof.nodes = [
+            ProxyNode(tag=f"NL-{i}", type="vless", server=f"185.20.2.{i+1}", server_port=443, country="NL", actual_country="NL", latency_yt=80, latency_ytm=90, available_services=["youtube", "youtube_music"], is_alive=True)
+            for i in range(6)
+        ]
+
+        expanded_payload = {"text": "vless://11111111-1111-1111-1111-111111111111@185.20.2.1:443#NL-0"}
+        worker_runs = []
+
+        monkeypatch.setattr(pm_mod, "resolve_nested_subscriptions", lambda txt, proxy_url=None: expanded_payload["text"])
+        monkeypatch.setattr(pm, "_should_use_isolated_worker", lambda isolated=None: True)
+
+        class _FakeWorker:
+            def run(self, **kw):
+                worker_runs.append(kw)
+                return {
+                    "success": True,
+                    "checked": 1,
+                    "working": 6,
+                    "filtered_out": 0,
+                    "nodes": [n.to_compact_dict() for n in prof.nodes],
+                }
+
+            def cancel(self):
+                pass
+
+        monkeypatch.setattr(pm_mod, "IsolatedSyncProcess", _FakeWorker)
+
+        # First background sync runs worker and stores sha256 digest in prof.etag
+        r1 = pm.sync_nodes(profile_id="default", mode="background", resolve_egress=False)
+        assert r1["success"] is True and not r1.get("skipped")
+        assert len(worker_runs) == 1
+        assert prof.etag.startswith("sha256:")
+
+        # Second background sync with identical expanded payload short-circuits without spawning worker
+        r2 = pm.sync_nodes(profile_id="default", mode="background", resolve_egress=False)
+        assert r2["success"] is True and r2.get("skipped") is True and r2.get("not_modified") is True
+        assert len(worker_runs) == 1
+
+        # Changing upstream content invalidates the digest and runs the worker again
+        expanded_payload["text"] = "vless://22222222-2222-2222-2222-222222222222@185.20.2.9:443#DE-New"
+        r3 = pm.sync_nodes(profile_id="default", mode="background", resolve_egress=False)
+        assert r3["success"] is True and not r3.get("skipped")
+        assert len(worker_runs) == 2
+
+    def test_clash_ping_pool_reuse_ssl_context_cache_and_worker_env(self, monkeypatch):
+        import io
+        import http.server
+        import subprocess
+        import threading
+        from network.clash_client import ClashApiClient
+        from network.proxy_probe import create_probe_session
+        from network.sync_worker import IsolatedSyncProcess
+
+        # 1. Shared SSLContext cached across StdlibProbeSession instances
+        s1 = create_probe_session(proxy_url=None)
+        s2 = create_probe_session(proxy_url="http://127.0.0.1:12211")
+        assert s1._ssl_ctx is s2._ssl_ctx
+
+        # 2. ClashApiClient.ping_services(parallel=True) reuses one persistent ThreadPoolExecutor
+        class _DelayHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"delay": 55}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DelayHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        client = ClashApiClient(api_port=port)
+        try:
+            d1 = client.ping_services("NL-1", timeout_ms=1000, parallel=True)
+            pool_ref = client._ping_pool
+            d2 = client.ping_services("NL-2", timeout_ms=1000, parallel=True)
+            assert d1 == {"youtube": 55, "youtube_music": 55}
+            assert d2 == {"youtube": 55, "youtube_music": 55}
+            assert pool_ref is not None and client._ping_pool is pool_ref
+        finally:
+            client.close()
+            assert client._ping_pool is None
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. IsolatedSyncProcess overrides daemon GOGC/GOMEMLIMIT and caps GOMAXPROCS
+        captured = {}
+
+        class _FakeProc:
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO('{"event":"done","success":true,"checked":0,"working":0,"filtered_out":0,"nodes":[]}\n')
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(cmd, **kw):
+            captured["env"] = kw.get("env") or {}
+            return _FakeProc()
+
+        monkeypatch.setenv("GOGC", "20")
+        monkeypatch.setenv("GOMEMLIMIT", "24MiB")
+        monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+        res = IsolatedSyncProcess().run(
+            nodes=[ProxyNode(tag="N1", type="vless", server="1.1.1.1", server_port=443)],
+            filters={},
+            mode="background",
+        )
+        assert res["success"] is True
+        assert captured["env"]["GOGC"] == "100"
+        assert captured["env"]["GOMEMLIMIT"] == "128MiB"
+        assert captured["env"]["GOMAXPROCS"] == "2"
+
+

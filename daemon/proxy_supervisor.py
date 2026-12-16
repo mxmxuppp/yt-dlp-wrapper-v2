@@ -45,6 +45,8 @@ CURRENT_NODE_RECHECK_EVERY = 4         # prioritize active node every N standby 
 SYNC_CHECK_INTERVAL = 30.0             # check profile refresh schedule every 30s
 MIN_HEALTHY_POOL_RESYNC = 5            # trigger early gentle refresh if healthy pool shrinks below 5
 LOW_POOL_SYNC_COOLDOWN = 5 * 60        # avoid rapid refetch loops if subscription is temporarily broken
+SYNC_FAIL_BASE_COOLDOWN = 5 * 60       # initial retry backoff (5m -> 10m -> 20m) after failed sync
+SYNC_FAIL_MAX_COOLDOWN = 20 * 60       # cap retry backoff after repeated subscription failures
 SLEEP_WAKE_DRIFT_SEC = 25.0            # wall-clock vs monotonic jump indicates Windows Sleep/Resume
 
 
@@ -71,6 +73,8 @@ class ProxySupervisor:
         self._last_shared_check_mono: float = 0.0
         self._last_shared_deep_mono: float = 0.0
         self._last_low_pool_sync_by_profile: dict[str, float] = {}
+        self._sync_fail_streak_by_profile: dict[str, int] = {}
+        self._next_sync_retry_by_profile: dict[str, float] = {}
         self._last_wall_minus_mono: float = time.time() - time.monotonic()
         self._probe_index: int = 0
         self._probes_since_current: int = CURRENT_NODE_RECHECK_EVERY
@@ -113,9 +117,10 @@ class ProxySupervisor:
         with self.pm._lock:
             dl_pid = self.pm.active_profile_id
             sh_pid = self.pm.get_effective_shared_profile_id()
-            # Priority order: shared 10808 -> download 12211 -> remaining profiles
+            # Only auto-refresh profiles actively bound to DOWNLOAD (12211) or SHARED (10808);
+            # idle backup profiles refresh automatically once selected onto either lane.
             ordered_ids: list[str] = []
-            for pid in (sh_pid, dl_pid, *self.pm.profile_order):
+            for pid in (sh_pid, dl_pid):
                 if pid in self.pm.profiles and pid not in ordered_ids:
                     ordered_ids.append(pid)
 
@@ -124,6 +129,8 @@ class ProxySupervisor:
                 if not prof.auto_refresh:
                     continue
                 if prof.source_type == "custom" and not self.pm.get_custom_proxies_text(pid).strip():
+                    continue
+                if now < self._next_sync_retry_by_profile.get(pid, 0.0):
                     continue
 
                 healthy = prof.healthy_count()
@@ -140,22 +147,37 @@ class ProxySupervisor:
                 if last_ts > 0 and (now - last_ts) >= interval_sec:
                     return pid, "плановое фоновое"
 
-                # 3. Initial auto-seed for an empty profile with configured sources that has never synced yet (only for active/shared)
+                # 3. Initial auto-seed for an empty profile with configured sources that has never synced yet
                 has_sources = (
                     prof.source_type == "url"
                     or bool(self.pm.get_custom_proxies_text(pid).strip())
                 )
-                if last_ts == 0 and not prof.nodes and pid in (dl_pid, sh_pid) and has_sources:
+                if last_ts == 0 and not prof.nodes and has_sources:
                     last_lp = self._last_low_pool_sync_by_profile.get(pid, 0.0)
                     if (now - last_lp) >= LOW_POOL_SYNC_COOLDOWN:
                         return pid, "первичное наполнение"
 
         return None
 
+    def _record_sync_outcome(self, profile_id: str, success: bool, cancelled: bool = False) -> None:
+        if success:
+            self._sync_fail_streak_by_profile.pop(profile_id, None)
+            self._next_sync_retry_by_profile.pop(profile_id, None)
+            return
+        if cancelled:
+            self._next_sync_retry_by_profile[profile_id] = time.time() + LOW_POOL_SYNC_COOLDOWN
+            return
+        streak = self._sync_fail_streak_by_profile.get(profile_id, 0) + 1
+        self._sync_fail_streak_by_profile[profile_id] = streak
+        cooldown = min(SYNC_FAIL_MAX_COOLDOWN, SYNC_FAIL_BASE_COOLDOWN * (2 ** min(streak - 1, 3)))
+        self._next_sync_retry_by_profile[profile_id] = time.time() + cooldown
+
     def _spawn_background_refresh(self, profile_id: str, reason: str) -> None:
         if self._bg_sync_thread is not None and self._bg_sync_thread.is_alive():
             return
-        self._last_low_pool_sync_by_profile[profile_id] = time.time()
+        now = time.time()
+        self._last_low_pool_sync_by_profile[profile_id] = now
+        self._next_sync_retry_by_profile[profile_id] = now + LOW_POOL_SYNC_COOLDOWN
 
         def _worker() -> None:
             try:
@@ -165,6 +187,11 @@ class ProxySupervisor:
                     profile_id=profile_id,
                     mode="background",
                     defer_live_reload=defer,
+                )
+                self._record_sync_outcome(
+                    profile_id,
+                    success=bool(res.get("success")),
+                    cancelled=bool(res.get("cancelled")),
                 )
                 logger.info("Фоновое обновление профиля %s завершено: %s", profile_id, {
                     k: res.get(k) for k in ("success", "skipped", "working", "filtered_out", "elapsed_ms", "error")
@@ -176,6 +203,7 @@ class ProxySupervisor:
                     except Exception:
                         pass
             except Exception as e:
+                self._record_sync_outcome(profile_id, success=False)
                 logger.debug("Ошибка фонового обновления профиля %s: %s", profile_id, e)
 
         t = threading.Thread(target=_worker, name=f"ProxyBgRefresh-{profile_id}", daemon=True)

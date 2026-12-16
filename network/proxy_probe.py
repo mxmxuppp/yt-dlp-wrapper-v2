@@ -85,6 +85,22 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_SHARED_SSL_CTX_LOCK = threading.Lock()
+_SHARED_SSL_CTX: Optional[ssl.SSLContext] = None
+
+
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    """Caches the immutable default SSLContext to avoid re-enumerating Windows cert stores per node."""
+    global _SHARED_SSL_CTX
+    ctx = _SHARED_SSL_CTX
+    if ctx is not None:
+        return ctx
+    with _SHARED_SSL_CTX_LOCK:
+        if _SHARED_SSL_CTX is None:
+            _SHARED_SSL_CTX = ssl.create_default_context()
+        return _SHARED_SSL_CTX
+
+
 class StdlibProbeResponse:
     """Lightweight requests.Response-compatible wrapper backed by stdlib urllib/http.client."""
 
@@ -198,7 +214,7 @@ class StdlibProbeSession:
     def __init__(self, proxy_url: Optional[str] = None, pool_size: int = 12) -> None:
         self.proxy_url = proxy_url
         self.pool_size = max(1, int(pool_size))
-        self._ssl_ctx = ssl.create_default_context()
+        self._ssl_ctx = _get_shared_ssl_context()
         proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else {}
         proxy_handler = urllib.request.ProxyHandler(proxies)
         https_handler = urllib.request.HTTPSHandler(context=self._ssl_ctx)

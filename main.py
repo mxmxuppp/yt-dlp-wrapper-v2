@@ -284,9 +284,10 @@ def main() -> None:
 
     # Resident Daemon mode (NEVER loads yt-dlp, quickjs, pywebview, PIL, mutagen, tkinter)
     if is_daemon_mode:
-        # Keep in-process Go (_libbox.pyd) GC aggressive & memory-bounded in background
+        # Keep in-process Go (_libbox.pyd) GC memory-bounded & thread-capped in background
         os.environ.setdefault("GOGC", "20")
         os.environ.setdefault("GOMEMLIMIT", "24MiB")
+        os.environ.setdefault("GOMAXPROCS", "2")
         if sys.platform == "win32":
             try:
                 import ctypes

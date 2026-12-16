@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import copy
 import datetime
+import hashlib
+import json
 import queue
 import socket
 import threading
@@ -1954,14 +1956,15 @@ class ProxyManager:
             new_etag = prev_etag
             new_lm = prev_lm
             if eff_type == "url":
+                http_etag = "" if prev_etag.startswith("sha256:") else prev_etag
                 try:
                     raw_text, meta = fetch_subscription_with_meta(
                         eff_url,
                         proxy_url=live_proxy_for_fetch,
-                        etag=prev_etag,
+                        etag=http_etag,
                         last_modified=prev_lm,
                     )
-                    new_etag = str(meta.get("etag") or prev_etag or "")
+                    new_etag = str(meta.get("etag") or http_etag or "")
                     new_lm = str(meta.get("last_modified") or prev_lm or "")
                     if meta.get("not_modified") and mode == "background" and existing_healthy >= 5:
                         now_ts = int(time.time())
@@ -1987,6 +1990,28 @@ class ProxyManager:
                 if not raw_text.strip():
                     return {"success": False, "error": "Список своих прокси пуст", "working": 0}
                 raw_text = resolve_nested_subscriptions(raw_text, proxy_url=live_proxy_for_fetch)
+                digest_input = (
+                    raw_text.replace("\r\n", "\n")
+                    + "\n"
+                    + json.dumps(filters, sort_keys=True, separators=(",", ":"))
+                )
+                new_etag = "sha256:" + hashlib.sha256(digest_input.encode("utf-8", errors="replace")).hexdigest()
+                new_lm = ""
+                if mode == "background" and prev_etag == new_etag and existing_healthy >= 5:
+                    now_ts = int(time.time())
+                    with self._lock:
+                        prof = self.get_profile(pid)
+                        prof.last_synced_ts = now_ts
+                        prof.last_synced_at = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+                        self._save_locked(profile_id=pid)
+                    return {
+                        "success": True,
+                        "skipped": True,
+                        "not_modified": True,
+                        "profile_id": pid,
+                        "working": len(existing_nodes),
+                        "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+                    }
 
             if self._cancel_sync_event.is_set():
                 return {"success": False, "cancelled": True, "error": "Синхронизация отменена", "working": 0}
@@ -2071,7 +2096,7 @@ class ProxyManager:
                 prof.nodes = final_working
                 prof.last_synced_ts = now_ts
                 prof.last_synced_at = now_str
-                if eff_type == "url":
+                if eff_type in ("url", "custom"):
                     prof.etag = new_etag
                     prof.last_modified = new_lm
 

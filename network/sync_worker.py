@@ -61,23 +61,23 @@ MANUAL_TUNING = {
 }
 
 BACKGROUND_TUNING = {
-    "tcp_concurrency": 35,
+    "tcp_concurrency": 30,
     "tcp_timeout": 1.2,
-    "tcp_batch_sleep": 0.02,
-    "ping_workers": 10,
-    "ping_max_candidates": 400,
-    "ping_early_stop_base": 45,
-    "ping_early_stop_deep": 80,
+    "tcp_batch_sleep": 0.025,
+    "ping_workers": 6,
+    "ping_max_candidates": 240,
+    "ping_early_stop_base": 40,
+    "ping_early_stop_deep": 70,
     "max_passes": 1,
     "min_clean_for_stop": 8,
-    "egress_workers": 4,
-    "max_deep_candidates": 80,
-    "max_egress_candidates": 45,
+    "egress_workers": 3,
+    "max_deep_candidates": 65,
+    "max_egress_candidates": 40,
     "target_pool_size": 25,
     "speed_top_n": 6,
     "speed_sample_bytes": 262144,
     "speed_max_read_s": 1.4,
-    "pacing_sleep": 0.04,
+    "pacing_sleep": 0.05,
 }
 
 
@@ -276,7 +276,13 @@ def run_sync_funnel(
                 if pacing > 0:
                     time.sleep(pacing)
                 if req_services == {"youtube", "youtube_music"}:
-                    delays = clash.ping_services(node.tag, timeout_ms=eff_timeout_ms, parallel=True)
+                    # Background mode fast-fails dead nodes on YouTube before testing YTM,
+                    # cutting proxy TLS handshakes roughly in half without inner thread fan-out.
+                    delays = clash.ping_services(
+                        node.tag,
+                        timeout_ms=eff_timeout_ms,
+                        parallel=(mode != "background"),
+                    )
                     yt = delays.get("youtube")
                     ytm = delays.get("youtube_music")
                 elif "youtube" in req_services:
@@ -716,6 +722,19 @@ class IsolatedSyncProcess:
             if mode == "background":
                 creationflags |= _BELOW_NORMAL_PRIORITY_CLASS
 
+        # Override daemon's tight GOGC=20/GOMEMLIMIT=24MiB inside the short-lived sync worker
+        # so loading 200-1200 outbounds never triggers Go GC thrashing, while capping GOMAXPROCS
+        # so background sync stays quiet on multi-core CPUs.
+        worker_env = os.environ.copy()
+        if mode == "background":
+            worker_env["GOGC"] = "100"
+            worker_env["GOMEMLIMIT"] = "128MiB"
+            worker_env["GOMAXPROCS"] = "2"
+        else:
+            worker_env["GOGC"] = "100"
+            worker_env["GOMEMLIMIT"] = "192MiB"
+            worker_env["GOMAXPROCS"] = str(max(2, min(4, (os.cpu_count() or 4) // 2)))
+
         req_payload = {
             "nodes": [n.to_compact_dict() for n in nodes],
             "filters": normalize_proxy_filters(filters),
@@ -736,6 +755,7 @@ class IsolatedSyncProcess:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                env=worker_env,
                 creationflags=creationflags,
             )
         except Exception as e:
