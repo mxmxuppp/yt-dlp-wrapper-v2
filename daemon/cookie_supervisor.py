@@ -131,11 +131,19 @@ class CookieSupervisor:
             if res.success:
                 with self._lock:
                     self.last_refresh_time = time.time()
+                logger.info(
+                    "Фоновое обновление кук успешно (source=%s, yt_status=%s, total=%d).",
+                    src_mode,
+                    self.cm.youtube_status,
+                    self.cm.total_count,
+                )
                 if callable(self.on_status_change):
                     self.on_status_change()
                 return True, None
+            logger.warning("Фоновое обновление кук не удалось (source=%s): %s", src_mode, res.error)
             return False, res.error
         except Exception as e:
+            logger.warning("Исключение при фоновом обновлении кук: %s", e)
             return False, str(e)
         finally:
             with self._lock:

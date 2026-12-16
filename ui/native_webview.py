@@ -327,6 +327,7 @@ class NativeWebViewWindow:
 
         fn = self._api_methods.get(method)
         if fn is None:
+            logger.warning("Unknown bridge RPC method: %s", method)
             err_js = f"window.__wv2Reject && window.__wv2Reject({int(call_id)}, {json.dumps(f'Unknown API method: {method}')});"
             self.evaluate_js(err_js)
             return
@@ -337,6 +338,7 @@ class NativeWebViewWindow:
                 res_json = json.dumps(res, ensure_ascii=False, default=str)
                 self.evaluate_js(f"window.__wv2Resolve && window.__wv2Resolve({int(call_id)}, {res_json});")
             except Exception as exc:
+                logger.exception("Bridge RPC %s failed", method)
                 err_json = json.dumps(f"{type(exc).__name__}: {exc}", ensure_ascii=False)
                 self.evaluate_js(f"window.__wv2Reject && window.__wv2Reject({int(call_id)}, {err_json});")
 

@@ -135,6 +135,103 @@ class TestAppUpdater:
         finally:
             store.delete_root_tree(force=True)
 
+    def test_web_redirect_reads_302_location_without_following_and_skips_checksum(self, monkeypatch):
+        import http.server
+        import threading
+
+        store = _make_isolated_store("appupd_302")
+        requested_paths = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_HEAD(self):
+                requested_paths.append(("HEAD", self.path))
+                if self.path == "/releases/latest":
+                    self.send_response(302)
+                    self.send_header("Location", "/mxmxuppp/yt-dlp-wrapper-v2/releases/tag/v9.9.1")
+                    self.end_headers()
+                else:
+                    self.send_response(500)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        checksum_calls = []
+        monkeypatch.setattr(upd, "get_latest_release_web_url", lambda owner=None, repo=None: f"http://127.0.0.1:{port}/releases/latest")
+        monkeypatch.setattr(upd, "_has_system_proxy", lambda: False)
+        monkeypatch.setattr(upd, "_http_get_bytes", lambda *a, **k: checksum_calls.append(a) or b"")
+        try:
+            res = upd.check_for_app_update(store=store, fetch_checksum=False)
+            assert res["update_available"] is True
+            assert res["release"].version == "9.9.1"
+            assert res["release"].sha256 == ""
+            assert requested_paths == [("HEAD", "/releases/latest")]
+            assert checksum_calls == []
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            store.delete_root_tree(force=True)
+
+    def test_transport_race_recovers_from_10054_and_ignores_hung_route(self, monkeypatch):
+        monkeypatch.setattr(upd, "_has_system_proxy", lambda: True)
+        candidates = upd._resolve_transport_candidates(proxy_url="http://127.0.0.1:12211")
+        assert candidates == [None, upd._SYSTEM_PROXY, "http://127.0.0.1:12211"]
+
+        def _worker(px):
+            if px is None:
+                raise ConnectionResetError(10054, "Connection reset by peer")
+            if px == "http://127.0.0.1:12211":
+                time.sleep(2.0)
+                return "slow-daemon-proxy"
+            return "fast-system-proxy"
+
+        t0 = time.monotonic()
+        winner = upd._race_transports(candidates, _worker)
+        elapsed = time.monotonic() - t0
+        assert winner == "fast-system-proxy"
+        assert elapsed < 0.5
+
+    def test_download_release_asset_lazily_fetches_checksum(self, tmp_path, monkeypatch):
+        zip_bytes = b"portable-zip-payload"
+        good_sha = hashlib.sha256(zip_bytes).hexdigest().lower()
+
+        class _FakeResp(io.BytesIO):
+            headers = {"Content-Length": str(len(zip_bytes))}
+            def __enter__(self): return self
+            def __exit__(self, *a): self.close()
+
+        class _FakeOpener:
+            def open(self, req, timeout=120.0):
+                return _FakeResp(zip_bytes)
+
+        fetched_urls = []
+        monkeypatch.setattr(upd, "_has_system_proxy", lambda: False)
+        monkeypatch.setattr(upd, "_build_opener", lambda px=None: _FakeOpener())
+        monkeypatch.setattr(
+            upd,
+            "_http_get_bytes",
+            lambda url, **kw: fetched_urls.append(url) or f"{good_sha}  {PORTABLE_ASSET_NAME}\n".encode("utf-8"),
+        )
+        rel = upd.AppRelease(
+            version="2.5.0",
+            tag_name="v2.5.0",
+            asset_name=PORTABLE_ASSET_NAME,
+            download_url="https://example.com/portable.zip",
+            size=len(zip_bytes),
+            sha256="",
+            checksum_url="https://example.com/portable.zip.sha256",
+        )
+        dest = tmp_path / PORTABLE_ASSET_NAME
+        digest = upd.download_release_asset(rel, dest)
+        assert digest == good_sha
+        assert rel.sha256 == good_sha
+        assert fetched_urls == ["https://example.com/portable.zip.sha256"]
+        assert dest.read_bytes() == zip_bytes
+
     def test_download_sha256_mismatch_fails_loudly(self, tmp_path, monkeypatch):
         zip_bytes = b"not-matching-content"
 

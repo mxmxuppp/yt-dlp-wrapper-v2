@@ -13,12 +13,14 @@ Isolated Zero-Downtime Proxy Sync Worker (--proxy-sync-worker):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -35,6 +37,8 @@ from .proxy_probe import (
 )
 from .singbox_config import build_node_outbound
 from .singbox_runner import SingboxRunner, alloc_free_ports
+
+logger = logging.getLogger("network.sync_worker")
 
 # Windows process creation flags
 _CREATE_NO_WINDOW = 0x08000000
@@ -750,7 +754,7 @@ class IsolatedSyncProcess:
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -759,7 +763,26 @@ class IsolatedSyncProcess:
                 creationflags=creationflags,
             )
         except Exception as e:
+            logger.error("Не удалось запустить --proxy-sync-worker (%s): %s", mode, e)
             return {"success": False, "error": f"Не удалось запустить воркер синка: {e}", "nodes": []}
+
+        # Drain stderr into a small bounded tail so child crashes/tracebacks are never lost
+        stderr_tail: deque[str] = deque(maxlen=25)
+
+        def _drain_stderr() -> None:
+            err_pipe = getattr(proc, "stderr", None)
+            if err_pipe is None:
+                return
+            try:
+                for err_line in err_pipe:
+                    s_err = err_line.rstrip()
+                    if s_err:
+                        stderr_tail.append(s_err)
+            except Exception:
+                pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, name="ProxySyncStderr", daemon=True)
+        stderr_thread.start()
 
         with self._lock:
             self._proc = proc
@@ -828,13 +851,22 @@ class IsolatedSyncProcess:
                 proc.wait(timeout=1.5)
             except Exception:
                 pass
+            stderr_thread.join(timeout=0.3)
             with self._lock:
                 self._proc = None
 
         if self._cancelled.is_set():
             return {"success": False, "cancelled": True, "error": "Синхронизация отменена", "nodes": []}
         if timed_out.is_set():
+            logger.warning("Воркер синка (%s) превысил hard_timeout=%.0fs", mode, hard_timeout)
             return {"success": False, "error": "Превышено время обновления пула прокси", "nodes": []}
         if final_res is None:
+            tail_txt = " | ".join(stderr_tail)
+            if tail_txt:
+                logger.error("Воркер синка (%s) завершился без результата (rc=%s): %s", mode, proc.poll(), tail_txt[-800:])
+            else:
+                logger.error("Воркер синка (%s) завершился без результата (rc=%s)", mode, proc.poll())
             return {"success": False, "error": "Воркер обновления прокси завершился без результата", "nodes": []}
+        if not final_res.get("success") and stderr_tail:
+            logger.warning("Воркер синка (%s) вернул ошибку (%s); stderr: %s", mode, final_res.get("error"), " | ".join(stderr_tail)[-600:])
         return final_res

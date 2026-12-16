@@ -19,10 +19,13 @@ import sys
 import time
 import json
 import ctypes
+import logging
 import threading
 import subprocess
 from pathlib import Path
 from typing import Optional, Dict, Any, List, TYPE_CHECKING
+
+logger = logging.getLogger("ui.bridge")
 
 from core.config import (
     DEFAULT_CONFIG,
@@ -1611,7 +1614,7 @@ class WebBridge:
         try:
             from core.app_updater import check_for_app_update as _local_check
             px_url = self._proxy_adapter.http_proxy_url if self._proxy_adapter.enabled else None
-            res = _local_check(proxy_url=px_url)
+            res = _local_check(proxy_url=px_url, fetch_checksum=False)
             return {
                 "success": True,
                 "error": "",
@@ -1657,6 +1660,80 @@ class WebBridge:
 
         return {"success": False, "error": "Демон не запущен — перезапустите приложение"}
 
+    # --- 8. Diagnostics & Client Error Logging ---
+
+    def log_client_error(
+        self,
+        kind: str = "js_error",
+        message: str = "",
+        source: str = "",
+        lineno: int = 0,
+        colno: int = 0,
+        stack: str = "",
+    ) -> Dict[str, Any]:
+        """Records uncaught WebView2 frontend JS errors into ui.log."""
+        k = str(kind or "js_error")[:40]
+        msg = str(message or "")[:500]
+        src = str(source or "")[:200]
+        stk = str(stack or "")[:1200]
+        loc = f" at {src}:{int(lineno or 0)}:{int(colno or 0)}" if src else ""
+        if stk:
+            logger.error("[UI %s] %s%s\n%s", k, msg, loc, stk)
+        else:
+            logger.error("[UI %s] %s%s", k, msg, loc)
+        return {"success": True}
+
+    def copy_diagnostic_logs(self) -> Dict[str, Any]:
+        """Collects all logs + full system & PATH diagnostics into a maximally compressed ZIP and copies it to clipboard."""
+        try:
+            from core.diagnostics import build_diagnostics_bundle
+
+            daemon_alive = False
+            proxy_state: Optional[Dict[str, Any]] = None
+            cookie_state: Optional[Dict[str, Any]] = None
+            try:
+                ping_resp = self._daemon_client.call("PING", timeout_ms=800)
+                daemon_alive = bool(ping_resp and ping_resp.get("status") == "ok")
+                if daemon_alive:
+                    px_resp = self._daemon_client.call("PROXY_GET_STATE", timeout_ms=1500)
+                    if px_resp and px_resp.get("status") == "ok" and isinstance(px_resp.get("data"), dict):
+                        proxy_state = px_resp["data"]
+                    ck_resp = self._daemon_client.call("COOKIE_GET_STATE", timeout_ms=1500)
+                    if ck_resp and ck_resp.get("status") == "ok" and isinstance(ck_resp.get("data"), dict):
+                        cookie_state = ck_resp["data"]
+            except Exception as exc:
+                logger.warning("Сбор live-статуса демона для диагностики не удался: %s", exc)
+
+            res = build_diagnostics_bundle(
+                current_dir=self._current_dir,
+                proxy_state=proxy_state,
+                cookie_state=cookie_state,
+                daemon_alive=daemon_alive,
+                app_config=self._config,
+            )
+            filepath = str(res.get("filepath") or "")
+            if not res.get("success") or not filepath or not Path(filepath).is_file():
+                return {"success": False, "error": "Не удалось создать архив логов"}
+
+            copied = copy_files_to_clipboard_win32(filepath)
+            logger.info(
+                "Диагностический архив собран: %s (%d байт из %d, %s, файлов=%d, clipboard=%s)",
+                res.get("filename"),
+                res.get("size_bytes", 0),
+                res.get("raw_bytes", 0),
+                res.get("compression", "?"),
+                res.get("file_count", 0),
+                copied,
+            )
+            res["copied"] = copied
+            if not copied:
+                res["success"] = False
+                res["error"] = f"Архив создан ({filepath}), но не удалось скопировать в буфер обмена"
+            return res
+        except Exception as exc:
+            logger.exception("Ошибка сборки диагностических логов")
+            return {"success": False, "error": str(exc)}
+
     # --- Download History (Compressed in Registry) ---
 
     def get_history(self) -> List[Dict[str, Any]]:
@@ -1688,6 +1765,7 @@ class WebBridge:
             cancel_ev = threading.Event()
             self._active_scrape_cancel = cancel_ev
 
+        t_scrape = time.perf_counter()
         try:
             if self._proxy_adapter.is_syncing and not self._proxy_adapter.is_running:
                 return {"success": False, "scrape_id": my_id, "error": "Выполняется обновление пула прокси. Дождитесь завершения."}
@@ -1712,7 +1790,15 @@ class WebBridge:
                 if my_id != self._active_scrape_id or cancel_ev.is_set():
                     return {"success": False, "cancelled": True, "scrape_id": my_id, "error": "Скрапинг отменен"}
 
+            dt_ms = int((time.perf_counter() - t_scrape) * 1000)
             if not scrape_res.success or not scrape_res.data:
+                logger.warning(
+                    "Скрап не удался [%s] (%d ms): %s — %s",
+                    f_res.platform,
+                    dt_ms,
+                    f_res.clean_url,
+                    scrape_res.error or "нет метаданных",
+                )
                 return {"success": False, "scrape_id": my_id, "error": scrape_res.error or "Не удалось получить метаданные"}
 
             from core.stream_parser import StreamParser
@@ -1725,6 +1811,15 @@ class WebBridge:
                 self._last_summary = summary
                 self._last_clean_url = f_res.clean_url
 
+            logger.info(
+                "Скрап OK [%s] (%d ms, cached=%s, video=%d, audio=%d): %s",
+                f_res.platform,
+                dt_ms,
+                bool(scrape_res.cached),
+                len(summary.video_options),
+                len(summary.audio_options),
+                f_res.clean_url,
+            )
             return {
                 "success": True,
                 "scrape_id": my_id,
@@ -1919,6 +2014,14 @@ class WebBridge:
         clean_url = self._last_clean_url or ""
         scrape_res = self._last_scrape_res
         completed_filepath: Optional[str] = None
+        logger.info(
+            "Старт загрузки #%d: fmt=%s (%s) dir=%s url=%s",
+            download_id,
+            selected.id,
+            selected.label,
+            self._current_dir,
+            clean_url,
+        )
 
         try:
             if selected.type == "thumbnail":
@@ -2001,7 +2104,23 @@ class WebBridge:
                 "error": dl_result.error_message or "",
                 "copied_to_clipboard": copied_to_clipboard,
             }
+            if dl_result.success:
+                logger.info(
+                    "Загрузка #%d завершена OK (%.1fs, %.2f MB): %s",
+                    download_id,
+                    dl_result.elapsed_seconds,
+                    (dl_result.file_size_bytes or 0) / (1024 * 1024),
+                    dl_result.final_filepath or "",
+                )
+            elif not cancel_ev.is_set():
+                logger.warning(
+                    "Загрузка #%d завершилась ошибкой (%.1fs): %s",
+                    download_id,
+                    dl_result.elapsed_seconds,
+                    dl_result.error_message or "unknown",
+                )
         except Exception as e:
+            logger.exception("Исключение в потоке загрузки #%d", download_id)
             result_payload = {
                 "download_id": download_id,
                 "success": False,

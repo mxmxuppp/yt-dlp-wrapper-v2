@@ -14,12 +14,14 @@ Full portable self-updater for yt-dlp-wrapper v2 via GitHub Releases:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -29,6 +31,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +50,136 @@ from core.version import (
 logger = logging.getLogger("core.app_updater")
 
 _UPDATE_LOCK = threading.RLock()
+_SSL_CTX_LOCK = threading.Lock()
+_SHARED_SSL_CTX: Optional[ssl.SSLContext] = None
+_SYSTEM_PROXY = "__system__"
+_NO_RESULT = object()
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    """Caches the immutable default SSLContext to avoid re-enumerating Windows cert stores per request."""
+    global _SHARED_SSL_CTX
+    ctx = _SHARED_SSL_CTX
+    if ctx is not None:
+        return ctx
+    with _SSL_CTX_LOCK:
+        if _SHARED_SSL_CTX is None:
+            _SHARED_SSL_CTX = ssl.create_default_context()
+        return _SHARED_SSL_CTX
+
+
+def _has_system_proxy() -> bool:
+    try:
+        proxies = urllib.request.getproxies() or {}
+        return bool(proxies.get("https") or proxies.get("http"))
+    except Exception:
+        return False
+
+
+def _resolve_transport_candidates(
+    proxy_url: Optional[str] = None,
+    prefer_proxy_first: bool = False,
+) -> List[Optional[str]]:
+    """Returns deduplicated transport routes: direct (None), Windows/env system proxy, and daemon proxy."""
+    has_sys = _has_system_proxy()
+    if prefer_proxy_first:
+        raw: List[Optional[str]] = []
+        if proxy_url:
+            raw.append(proxy_url)
+        if has_sys:
+            raw.append(_SYSTEM_PROXY)
+        raw.append(None)
+    else:
+        raw = [None]
+        if has_sys:
+            raw.append(_SYSTEM_PROXY)
+        if proxy_url:
+            raw.append(proxy_url)
+
+    out: List[Optional[str]] = []
+    for item in raw:
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _race_transports(
+    candidates: List[Optional[str]],
+    worker_fn: Callable[[Optional[str]], Any],
+) -> Any:
+    """
+    Executes worker_fn across transport candidates in parallel and returns the first successful result
+    without waiting for slower or hung losers. Falls back to direct in-thread call for a single candidate.
+    """
+    if not candidates:
+        raise RuntimeError("No transport candidates available")
+    if len(candidates) == 1:
+        return worker_fn(candidates[0])
+
+    done_event = threading.Event()
+    lock = threading.Lock()
+    state: Dict[str, Any] = {
+        "result": _NO_RESULT,
+        "remaining": len(candidates),
+        "errors": [],
+    }
+
+    def _run(px: Optional[str]) -> None:
+        try:
+            res = worker_fn(px)
+        except Exception as exc:
+            with lock:
+                state["errors"].append(exc)
+                state["remaining"] -= 1
+                if state["remaining"] == 0:
+                    done_event.set()
+            return
+
+        with lock:
+            if state["result"] is _NO_RESULT:
+                state["result"] = res
+                done_event.set()
+            state["remaining"] -= 1
+
+    for px in candidates:
+        threading.Thread(target=_run, args=(px,), name="AppUpdaterRace", daemon=True).start()
+
+    done_event.wait()
+    if state["result"] is not _NO_RESULT:
+        return state["result"]
+
+    errors: List[Exception] = state["errors"]
+    if errors:
+        # Prefer concrete network/HTTP errors over generic timeouts when all routes fail
+        for err in errors:
+            if not isinstance(err, TimeoutError):
+                raise err
+        raise errors[-1]
+    raise RuntimeError("All transport candidates failed")
+
+
+def _decode_response_bytes(raw: bytes, headers: Any) -> bytes:
+    enc = ""
+    if headers is not None:
+        try:
+            enc = str(headers.get("Content-Encoding") or "").strip().lower()
+        except Exception:
+            enc = ""
+    if not raw or not enc:
+        return raw
+    if "gzip" in enc:
+        return gzip.decompress(raw)
+    if "deflate" in enc:
+        try:
+            return zlib.decompress(raw)
+        except zlib.error:
+            return zlib.decompress(raw, -zlib.MAX_WBITS)
+    return raw
 
 
 @dataclass
@@ -75,46 +208,43 @@ def fetch_latest_release_via_web_redirect(
     owner: str = GITHUB_OWNER,
     repo: str = GITHUB_REPO,
     proxy_url: Optional[str] = None,
-    timeout: float = 20.0,
+    timeout: float = 6.0,
 ) -> Optional[AppRelease]:
     """
     Resolves the latest GitHub release tag via https://github.com/<owner>/<repo>/releases/latest
-    HTTP redirect. Avoids api.github.com 60 req/hr unauthenticated IP rate limits completely.
+    302 Location header in a single round-trip (without following the redirect to render tag HTML).
+    Avoids api.github.com 60 req/hr unauthenticated IP rate limits completely.
     Returns None when the repository has no published releases yet.
     """
     web_url = get_latest_release_web_url(owner=owner, repo=repo)
     req_headers = {"User-Agent": f"yt-dlp-wrapper/{APP_VERSION}"}
-    attempts: List[Optional[str]] = [proxy_url, None] if proxy_url else [None]
-    last_err: Optional[Exception] = None
-    final_url = ""
+    candidates = _resolve_transport_candidates(proxy_url=proxy_url)
 
-    for px in attempts:
-        try:
-            opener = _build_opener(px)
-            req = urllib.request.Request(web_url, headers=req_headers, method="HEAD")
-            with opener.open(req, timeout=timeout) as resp:
-                final_url = str(resp.geturl() or "")
-            break
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return None
-            if e.code == 405:
+    def _probe(px: Optional[str]) -> str:
+        opener = _make_no_redirect_opener(px)
+        for method in ("HEAD", "GET"):
+            req = urllib.request.Request(web_url, headers=req_headers, method=method)
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    return str(resp.geturl() or "")
+            except urllib.error.HTTPError as e:
+                code = int(e.code)
+                loc = str(e.headers.get("Location") or "").strip() if e.headers else ""
                 try:
-                    opener = _build_opener(px)
-                    req = urllib.request.Request(web_url, headers=req_headers)
-                    with opener.open(req, timeout=timeout) as resp:
-                        final_url = str(resp.geturl() or "")
-                    break
-                except Exception as e2:
-                    last_err = e2
+                    e.close()
+                except Exception:
+                    pass
+                if code in (301, 302, 303, 307, 308) and loc:
+                    return urllib.parse.urljoin(web_url, loc)
+                if code == 404:
+                    return ""
+                if code == 405 and method == "HEAD":
                     continue
-            last_err = e
-        except Exception as e:
-            last_err = e
+                raise
+        return ""
 
+    final_url = _race_transports(candidates, _probe)
     if not final_url:
-        if last_err is not None:
-            raise last_err
         return None
 
     m = re.search(r"/releases/tag/([^/?#]+)", final_url)
@@ -172,43 +302,61 @@ def is_dev_checkout(root: Optional[Path] = None) -> bool:
     return (base / ".git").exists()
 
 
-def _build_opener(proxy_url: Optional[str] = None) -> urllib.request.OpenerDirector:
+def _create_opener(
+    proxy_url: Optional[str] = None,
+    *,
+    follow_redirects: bool = True,
+) -> urllib.request.OpenerDirector:
     handlers: List[Any] = []
-    if proxy_url:
+    if proxy_url == _SYSTEM_PROXY:
+        handlers.append(urllib.request.ProxyHandler())
+    elif proxy_url:
         handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
     else:
         handlers.append(urllib.request.ProxyHandler({}))
+    handlers.append(urllib.request.HTTPSHandler(context=_get_ssl_context()))
+    if not follow_redirects:
+        handlers.append(_NoRedirectHandler())
     return urllib.request.build_opener(*handlers)
+
+
+def _build_opener(proxy_url: Optional[str] = None) -> urllib.request.OpenerDirector:
+    return _create_opener(proxy_url, follow_redirects=True)
+
+
+_DEFAULT_BUILD_OPENER = _build_opener
+
+
+def _make_no_redirect_opener(proxy_url: Optional[str] = None) -> Any:
+    if _build_opener is _DEFAULT_BUILD_OPENER:
+        return _create_opener(proxy_url, follow_redirects=False)
+    return _build_opener(proxy_url)
 
 
 def _http_get_bytes(
     url: str,
     proxy_url: Optional[str] = None,
-    timeout: float = 20.0,
+    timeout: float = 8.0,
     headers: Optional[Dict[str, str]] = None,
 ) -> bytes:
     req_headers = {
         "User-Agent": f"yt-dlp-wrapper/{APP_VERSION}",
         "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "gzip, deflate",
     }
     if headers:
         req_headers.update(headers)
 
-    attempts: List[Optional[str]] = [proxy_url, None] if proxy_url else [None]
-    last_err: Optional[Exception] = None
-    for px in attempts:
-        try:
-            opener = _build_opener(px)
-            req = urllib.request.Request(url, headers=req_headers)
-            with opener.open(req, timeout=timeout) as resp:
-                return resp.read()
-        except urllib.error.HTTPError:
-            raise
-        except Exception as e:
-            last_err = e
-    if last_err is not None:
-        raise last_err
-    raise RuntimeError(f"Failed to fetch {url}")
+    candidates = _resolve_transport_candidates(proxy_url=proxy_url)
+
+    def _fetch(px: Optional[str]) -> bytes:
+        opener = _build_opener(px)
+        req = urllib.request.Request(url, headers=req_headers)
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return _decode_response_bytes(raw, getattr(resp, "headers", None))
+
+    return _race_transports(candidates, _fetch)
 
 
 def _extract_sha256_from_text(text: str, asset_name: str = "") -> str:
@@ -311,18 +459,42 @@ def get_app_update_state(store: Optional[RegistryStore] = None) -> Dict[str, Any
     }
 
 
+def _ensure_release_sha256(
+    release: AppRelease,
+    proxy_url: Optional[str] = None,
+    timeout: float = 10.0,
+) -> str:
+    if release.sha256 or not release.checksum_url:
+        return release.sha256
+    try:
+        cs_bytes = _http_get_bytes(
+            release.checksum_url,
+            proxy_url=proxy_url,
+            timeout=timeout,
+            headers={"Accept": "text/plain"},
+        )
+        release.sha256 = _extract_sha256_from_text(
+            cs_bytes.decode("utf-8", errors="replace"),
+            asset_name=release.asset_name,
+        )
+    except Exception as e:
+        logger.debug("Не удалось загрузить файл контрольной суммы: %s", e)
+    return release.sha256
+
+
 def check_for_app_update(
     proxy_url: Optional[str] = None,
     store: Optional[RegistryStore] = None,
     api_url: Optional[str] = None,
+    fetch_checksum: bool = True,
 ) -> Dict[str, Any]:
-    """Queries GitHub Releases for the latest portable release (rate-limit-free web redirect first)."""
+    """Queries GitHub Releases for the latest portable release (rate-limit-free 1-RTT 302 redirect first)."""
     reg = store or get_registry_store()
     release: Optional[AppRelease] = None
 
     if api_url:
         try:
-            raw = _http_get_bytes(api_url, proxy_url=proxy_url, timeout=20.0)
+            raw = _http_get_bytes(api_url, proxy_url=proxy_url, timeout=6.0)
             payload = json.loads(raw.decode("utf-8", errors="replace"))
             release = parse_github_release(payload)
         except urllib.error.HTTPError as e:
@@ -339,11 +511,11 @@ def check_for_app_update(
             raise
     else:
         try:
-            release = fetch_latest_release_via_web_redirect(proxy_url=proxy_url)
+            release = fetch_latest_release_via_web_redirect(proxy_url=proxy_url, timeout=6.0)
         except Exception as web_err:
             logger.debug("Web redirect check failed, falling back to GitHub API: %s", web_err)
             try:
-                raw = _http_get_bytes(get_latest_release_api_url(), proxy_url=proxy_url, timeout=20.0)
+                raw = _http_get_bytes(get_latest_release_api_url(), proxy_url=proxy_url, timeout=6.0)
                 payload = json.loads(raw.decode("utf-8", errors="replace"))
                 release = parse_github_release(payload)
             except urllib.error.HTTPError as e:
@@ -361,30 +533,19 @@ def check_for_app_update(
 
     now_ts = int(time.time())
     reg.set_int("Settings", "AppLastCheckTs", now_ts)
+    update_available = bool(release is not None and is_newer_app_version(release.version, APP_VERSION))
     if release is not None:
         reg.set_str("Settings", "AppLatestVersion", release.version)
         if release.html_url:
             reg.set_str("Settings", "AppLatestReleaseUrl", release.html_url)
-        if not release.sha256 and release.checksum_url:
-            try:
-                cs_bytes = _http_get_bytes(
-                    release.checksum_url,
-                    proxy_url=proxy_url,
-                    timeout=15.0,
-                    headers={"Accept": "text/plain"},
-                )
-                release.sha256 = _extract_sha256_from_text(
-                    cs_bytes.decode("utf-8", errors="replace"),
-                    asset_name=release.asset_name,
-                )
-            except Exception as e:
-                logger.debug("Не удалось загрузить файл контрольной суммы: %s", e)
+        if fetch_checksum and update_available and not release.sha256 and release.checksum_url:
+            _ensure_release_sha256(release, proxy_url=proxy_url, timeout=10.0)
     else:
         reg.set_str("Settings", "AppLatestVersion", "")
 
     st = get_app_update_state(store=reg)
     return {
-        "update_available": bool(release is not None and is_newer_app_version(release.version, APP_VERSION)),
+        "update_available": update_available,
         "release": release,
         "no_releases": release is None,
         "state": st,
@@ -402,7 +563,10 @@ def download_release_asset(
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
 
-    attempts: List[Optional[str]] = [proxy_url, None] if proxy_url else [None]
+    if not release.sha256 and release.checksum_url:
+        _ensure_release_sha256(release, proxy_url=proxy_url, timeout=10.0)
+
+    attempts = _resolve_transport_candidates(proxy_url=proxy_url, prefer_proxy_first=True)
     last_err: Optional[Exception] = None
 
     for px in attempts:
@@ -700,7 +864,7 @@ def prepare_app_update(
 
     with _UPDATE_LOCK:
         _emit("checking", "Проверка нового релиза на GitHub...")
-        chk = check_for_app_update(proxy_url=proxy_url, store=reg, api_url=api_url)
+        chk = check_for_app_update(proxy_url=proxy_url, store=reg, api_url=api_url, fetch_checksum=False)
         release: Optional[AppRelease] = chk.get("release")
 
         if release is None:

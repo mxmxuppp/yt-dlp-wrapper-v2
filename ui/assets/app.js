@@ -8,6 +8,44 @@
 (function () {
   'use strict';
 
+  // Forward uncaught frontend JS errors & unhandled rejections to ui.log (rate-limited)
+  let _clientErrTimestamps = [];
+  function reportClientErrorToLog(kind, message, source, lineno, colno, stack) {
+    try {
+      const api = window.pywebview && window.pywebview.api;
+      if (!api || typeof api.log_client_error !== 'function') return;
+      const now = Date.now();
+      _clientErrTimestamps = _clientErrTimestamps.filter((t) => (now - t) < 60000);
+      if (_clientErrTimestamps.length >= 15) return;
+      _clientErrTimestamps.push(now);
+      api.log_client_error(
+        String(kind || 'js_error'),
+        String(message || ''),
+        String(source || ''),
+        Number(lineno || 0),
+        Number(colno || 0),
+        String(stack || '')
+      ).catch(() => {});
+    } catch (_) { /* ignore */ }
+  }
+  window.addEventListener('error', (ev) => {
+    const err = ev && ev.error;
+    reportClientErrorToLog(
+      'js_error',
+      (ev && ev.message) || (err && err.message) || 'Unknown JS error',
+      (ev && ev.filename) || '',
+      (ev && ev.lineno) || 0,
+      (ev && ev.colno) || 0,
+      (err && err.stack) || ''
+    );
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    const reason = ev && ev.reason;
+    const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled promise rejection');
+    const stack = reason instanceof Error ? (reason.stack || '') : '';
+    reportClientErrorToLog('promise_rejection', msg, '', 0, 0, stack);
+  });
+
   const appState = {
     proxy: {},
     cookies: {},
@@ -4573,6 +4611,63 @@
       if (!r || !r.success) {
         if (el.appupdIndicator) el.appupdIndicator.classList.add('hidden');
         showToast((r && r.error) || 'Не удалось запустить обновление', 'err', 4500);
+      }
+    });
+  }
+
+  // Diagnostics: pack maximally compressed logs + full system & PATH snapshot and copy ZIP to clipboard
+  const rowDiagCopyLogs = document.getElementById('row-diag-copy-logs');
+  const valDiagCopyLogs = document.getElementById('val-diag-copy-logs');
+  let diagCopyBusy = false;
+  let diagCopyResetTimer = null;
+  if (rowDiagCopyLogs) {
+    rowDiagCopyLogs.addEventListener('click', async () => {
+      if (diagCopyBusy) return;
+      diagCopyBusy = true;
+      if (diagCopyResetTimer) {
+        clearTimeout(diagCopyResetTimer);
+        diagCopyResetTimer = null;
+      }
+      if (valDiagCopyLogs) {
+        valDiagCopyLogs.textContent = 'Сборка архива...';
+        valDiagCopyLogs.className = 'yellow-text';
+      }
+      try {
+        const r = await window.pywebview.api.copy_diagnostic_logs();
+        if (r && r.success) {
+          const kb = Math.max(1, Math.round((Number(r.size_bytes) || 0) / 1024));
+          if (valDiagCopyLogs) {
+            valDiagCopyLogs.textContent = `Скопировано (${kb} КБ)`;
+            valDiagCopyLogs.className = 'green-text';
+          }
+          showToast(`Архив логов скопирован (${kb} КБ) — вставь Ctrl+V`, 'ok', 4500);
+          diagCopyResetTimer = setTimeout(() => {
+            if (valDiagCopyLogs && !diagCopyBusy) {
+              valDiagCopyLogs.textContent = 'Скопировать логи';
+              valDiagCopyLogs.className = 'cyan-text';
+            }
+          }, 3500);
+        } else {
+          if (valDiagCopyLogs) {
+            valDiagCopyLogs.textContent = 'Ошибка сборки';
+            valDiagCopyLogs.className = 'red-text';
+          }
+          showToast((r && r.error) || 'Не удалось собрать архив логов', 'err', 5000);
+          diagCopyResetTimer = setTimeout(() => {
+            if (valDiagCopyLogs && !diagCopyBusy) {
+              valDiagCopyLogs.textContent = 'Скопировать логи';
+              valDiagCopyLogs.className = 'cyan-text';
+            }
+          }, 3500);
+        }
+      } catch (e) {
+        if (valDiagCopyLogs) {
+          valDiagCopyLogs.textContent = 'Ошибка сборки';
+          valDiagCopyLogs.className = 'red-text';
+        }
+        showToast(`Ошибка сборки логов: ${(e && e.message) || e}`, 'err', 5000);
+      } finally {
+        diagCopyBusy = false;
       }
     });
   }

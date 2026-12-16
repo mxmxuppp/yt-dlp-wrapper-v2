@@ -205,6 +205,14 @@ class SingboxRunner:
             self._config_hash = None
             self._status = ProxyStatus.ERROR
             self.last_error = f"Ошибка запуска _libbox: {last_exc}"
+            logger.error(
+                "Не удалось запустить _libbox (listen=%d api=%d shared=%s nodes=%d): %s",
+                self.listen_port,
+                self.api_port,
+                shared_port,
+                len(nodes or (shared_nodes or [])),
+                last_exc,
+            )
             return False
 
         if pruned_count:
@@ -229,6 +237,12 @@ class SingboxRunner:
         self._config_hash = None
         self._status = ProxyStatus.ERROR
         self.last_error = "Clash API не ответил после запуска _libbox"
+        logger.error(
+            "Clash API не ответил за 2.5с после запуска _libbox (listen=%d api=%d shared=%s)",
+            self.listen_port,
+            self.api_port,
+            shared_port,
+        )
         return False
 
     @staticmethod

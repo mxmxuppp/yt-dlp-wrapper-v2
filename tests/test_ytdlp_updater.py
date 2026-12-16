@@ -157,3 +157,88 @@ class TestYtdlpUpdater:
         assert set(supported_js_runtimes.value.keys()) == {"quickjs"}
         assert qjs_ok() is True
         assert FFmpegPostProcessor().available is True
+
+    def test_check_for_update_parallel_gzip_and_etag_304_cache(self, monkeypatch):
+        import gzip
+        import http.server
+        import threading
+
+        store = _make_isolated_store("ytdlp_etag")
+        hits = {"ytdlp": 0, "ejs": 0, "ytdlp_304": 0, "ejs_304": 0}
+        etags = {"ytdlp": '"etag-ytdlp-v1"', "ejs": '"etag-ejs-v1"'}
+
+        payloads = {
+            "ytdlp": json.dumps({
+                "info": {"version": "2099.1.2"},
+                "urls": [{
+                    "packagetype": "bdist_wheel",
+                    "filename": "yt_dlp-2099.1.2-py3-none-any.whl",
+                    "url": "https://example.invalid/yt_dlp.whl",
+                    "digests": {"sha256": "a" * 64},
+                    "size": 1234,
+                }],
+            }).encode("utf-8"),
+            "ejs": json.dumps({
+                "info": {"version": "1.2.3"},
+                "urls": [{
+                    "packagetype": "bdist_wheel",
+                    "filename": "yt_dlp_ejs-1.2.3-py3-none-any.whl",
+                    "url": "https://example.invalid/yt_dlp_ejs.whl",
+                    "digests": {"sha256": "b" * 64},
+                    "size": 567,
+                }],
+            }).encode("utf-8"),
+        }
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                key = "ytdlp" if self.path == "/yt-dlp/json" else "ejs"
+                hits[key] += 1
+                inm = self.headers.get("If-None-Match")
+                if inm == etags[key]:
+                    hits[f"{key}_304"] += 1
+                    self.send_response(304)
+                    self.send_header("ETag", etags[key])
+                    self.end_headers()
+                    return
+                body = gzip.compress(payloads[key])
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("ETag", etags[key])
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        monkeypatch.setattr(upd, "PYPI_YTDLP_URL", f"http://127.0.0.1:{port}/yt-dlp/json")
+        monkeypatch.setattr(upd, "PYPI_EJS_URL", f"http://127.0.0.1:{port}/yt-dlp-ejs/json")
+        monkeypatch.setattr("core.app_updater._has_system_proxy", lambda: False)
+        try:
+            # First check: 200 gzipped + stores ETags and versions
+            st1 = upd.check_for_update(store=store)
+            assert st1["latest_version"] == "2099.1.2"
+            assert st1["latest_ejs_version"] == "1.2.3"
+            assert st1["ytdlp_release"] is not None
+            assert st1["ejs_release"] is not None
+            assert store.get_str("Settings", "YtdlpPypiEtag", "") == etags["ytdlp"]
+            assert store.get_str("Settings", "YtdlpEjsPypiEtag", "") == etags["ejs"]
+
+            # Second check: hits 304 Not Modified (0 bytes) and preserves versions
+            st2 = upd.check_for_update(store=store)
+            assert st2["latest_version"] == "2099.1.2"
+            assert st2["latest_ejs_version"] == "1.2.3"
+            assert st2["ytdlp_release"] is None
+            assert st2["ejs_release"] is None
+            assert hits["ytdlp_304"] == 1
+            assert hits["ejs_304"] == 1
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            store.delete_root_tree(force=True)

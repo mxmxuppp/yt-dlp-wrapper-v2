@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 import zipfile
@@ -32,6 +33,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from core.app_updater import (
+    _SYSTEM_PROXY,
+    _decode_response_bytes,
+    _get_ssl_context,
+    _race_transports,
+    _resolve_transport_candidates,
+)
 from core.paths import (
     get_active_ytdlp_overlay_dir,
     get_project_root,
@@ -179,31 +187,82 @@ def get_ytdlp_state(store: Optional[RegistryStore] = None) -> Dict[str, Any]:
     }
 
 
+def _build_opener(proxy_url: Optional[str] = None) -> urllib.request.OpenerDirector:
+    handlers: List[Any] = []
+    if proxy_url == _SYSTEM_PROXY:
+        handlers.append(urllib.request.ProxyHandler())
+    elif proxy_url:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    else:
+        handlers.append(urllib.request.ProxyHandler({}))
+    handlers.append(urllib.request.HTTPSHandler(context=_get_ssl_context()))
+    return urllib.request.build_opener(*handlers)
+
+
 def _http_get_bytes(url: str, proxy_url: Optional[str] = None, timeout: float = 15.0) -> bytes:
-    """Downloads URL bytes trying direct first, then proxy_url fallback (or proxy if direct fails)."""
+    """Downloads URL bytes sequentially across direct, system proxy, and daemon proxy fallbacks."""
     headers = {"User-Agent": "yt-dlp-wrapper-updater/2.0"}
-    attempts: List[Optional[str]] = [None]
-    if proxy_url:
-        attempts.append(proxy_url)
+    attempts = _resolve_transport_candidates(proxy_url=proxy_url)
 
     last_exc: Optional[Exception] = None
     for px in attempts:
         try:
-            handlers = []
-            if px:
-                handlers.append(urllib.request.ProxyHandler({"http": px, "https": px}))
-            opener = urllib.request.build_opener(*handlers)
+            opener = _build_opener(px)
             req = urllib.request.Request(url, headers=headers)
             with opener.open(req, timeout=timeout) as resp:
-                return resp.read()
+                return _decode_response_bytes(resp.read(), getattr(resp, "headers", None))
         except Exception as e:
             last_exc = e
             continue
     raise RuntimeError(f"Не удалось скачать {url}: {last_exc}") from last_exc
 
 
-def fetch_pypi_wheel_release(package: str, api_url: str, proxy_url: Optional[str] = None) -> WheelRelease:
-    raw = _http_get_bytes(api_url, proxy_url=proxy_url, timeout=12.0)
+def _http_get_pypi_json(
+    url: str,
+    proxy_url: Optional[str] = None,
+    etag: str = "",
+    timeout: float = 8.0,
+) -> Tuple[Optional[bytes], str]:
+    """
+    Fetches PyPI JSON racing direct, system proxy, and daemon proxy with gzip + optional ETag.
+    Returns (None, etag) on HTTP 304 Not Modified, or (decoded_json_bytes, new_etag) on 200.
+    """
+    headers = {
+        "User-Agent": "yt-dlp-wrapper-updater/2.0",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip, deflate",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
+
+    candidates = _resolve_transport_candidates(proxy_url=proxy_url)
+
+    def _fetch(px: Optional[str]) -> Tuple[Optional[bytes], str]:
+        opener = _build_opener(px)
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = _decode_response_bytes(resp.read(), getattr(resp, "headers", None))
+                resp_etag = str(resp.headers.get("ETag") or "").strip() if getattr(resp, "headers", None) else ""
+                return raw, resp_etag
+        except urllib.error.HTTPError as e:
+            code = int(e.code)
+            resp_etag = str(e.headers.get("ETag") or "").strip() if getattr(e, "headers", None) else ""
+            try:
+                e.close()
+            except Exception:
+                pass
+            if code == 304:
+                return None, resp_etag or etag
+            raise
+
+    try:
+        return _race_transports(candidates, _fetch)
+    except Exception as e:
+        raise RuntimeError(f"Не удалось скачать {url}: {e}") from e
+
+
+def _parse_pypi_wheel_release(package: str, raw: bytes) -> WheelRelease:
     data = json.loads(raw.decode("utf-8"))
     version = str((data.get("info") or {}).get("version") or "").strip()
     urls = data.get("urls") or []
@@ -224,24 +283,72 @@ def fetch_pypi_wheel_release(package: str, api_url: str, proxy_url: Optional[str
     )
 
 
+def fetch_pypi_wheel_release(package: str, api_url: str, proxy_url: Optional[str] = None) -> WheelRelease:
+    raw, _ = _http_get_pypi_json(api_url, proxy_url=proxy_url, etag="", timeout=10.0)
+    if raw is None:
+        raise RuntimeError(f"Пустой ответ PyPI для {package}")
+    return _parse_pypi_wheel_release(package, raw)
+
+
 def check_for_update(
     proxy_url: Optional[str] = None,
     store: Optional[RegistryStore] = None,
+    use_etag: bool = True,
 ) -> Dict[str, Any]:
-    """Queries PyPI for latest yt-dlp and yt-dlp-ejs versions and persists check metadata."""
+    """Queries PyPI in parallel for latest yt-dlp and yt-dlp-ejs versions (with ETag 304 caching)."""
     reg = store or get_registry_store()
-    ytdlp_rel = fetch_pypi_wheel_release("yt-dlp", PYPI_YTDLP_URL, proxy_url=proxy_url)
+    cached_ytdlp_ver = reg.get_str("Settings", "YtdlpLatestVersion", "")
+    cached_ejs_ver = reg.get_str("Settings", "YtdlpLatestEjsVersion", "")
+    ytdlp_etag = reg.get_str("Settings", "YtdlpPypiEtag", "") if (use_etag and cached_ytdlp_ver) else ""
+    ejs_etag = reg.get_str("Settings", "YtdlpEjsPypiEtag", "") if (use_etag and cached_ejs_ver) else ""
+
+    results: Dict[str, Any] = {}
+    errors: Dict[str, Exception] = {}
+
+    def _query(key: str, pkg: str, url: str, etag: str) -> None:
+        try:
+            raw, new_etag = _http_get_pypi_json(url, proxy_url=proxy_url, etag=etag, timeout=8.0)
+            rel = _parse_pypi_wheel_release(pkg, raw) if raw is not None else None
+            results[key] = (rel, new_etag)
+        except Exception as e:
+            errors[key] = e
+
+    t_ejs = threading.Thread(
+        target=_query,
+        args=("ejs", "yt-dlp-ejs", PYPI_EJS_URL, ejs_etag),
+        name="PypiEjsCheck",
+        daemon=True,
+    )
+    t_ejs.start()
+    _query("ytdlp", "yt-dlp", PYPI_YTDLP_URL, ytdlp_etag)
+    t_ejs.join(timeout=8.5)
+
+    if "ytdlp" in errors:
+        raise errors["ytdlp"]
+
+    ytdlp_rel, new_ytdlp_etag = results["ytdlp"]
+    ytdlp_version = ytdlp_rel.version if ytdlp_rel is not None else cached_ytdlp_ver
+
     ejs_rel: Optional[WheelRelease] = None
-    try:
-        ejs_rel = fetch_pypi_wheel_release("yt-dlp-ejs", PYPI_EJS_URL, proxy_url=proxy_url)
-    except Exception as e:
-        logger.debug("Не удалось проверить yt-dlp-ejs на PyPI: %s", e)
+    ejs_version = cached_ejs_ver
+    new_ejs_etag = ejs_etag
+    if "ejs" in results:
+        ejs_rel, new_ejs_etag = results["ejs"]
+        if ejs_rel is not None:
+            ejs_version = ejs_rel.version
+    elif "ejs" in errors:
+        logger.debug("Не удалось проверить yt-dlp-ejs на PyPI: %s", errors["ejs"])
 
     now_ts = int(time.time())
     reg.set_int("Settings", "YtdlpLastCheckTs", now_ts)
-    reg.set_str("Settings", "YtdlpLatestVersion", ytdlp_rel.version)
-    if ejs_rel:
-        reg.set_str("Settings", "YtdlpLatestEjsVersion", ejs_rel.version)
+    if ytdlp_version:
+        reg.set_str("Settings", "YtdlpLatestVersion", ytdlp_version)
+    if new_ytdlp_etag:
+        reg.set_str("Settings", "YtdlpPypiEtag", new_ytdlp_etag)
+    if ejs_version:
+        reg.set_str("Settings", "YtdlpLatestEjsVersion", ejs_version)
+    if new_ejs_etag:
+        reg.set_str("Settings", "YtdlpEjsPypiEtag", new_ejs_etag)
     reg.set_str("Settings", "YtdlpLastUpdateError", "")
 
     st = get_ytdlp_state(store=reg)
@@ -465,8 +572,8 @@ def perform_update(
     with _UPDATE_LOCK:
         try:
             _emit("checking", "Проверка свежей версии yt-dlp на PyPI...")
-            checked = check_for_update(proxy_url=proxy_url, store=reg)
-            ytdlp_rel: WheelRelease = checked["ytdlp_release"]
+            checked = check_for_update(proxy_url=proxy_url, store=reg, use_etag=not force)
+            ytdlp_rel: Optional[WheelRelease] = checked.get("ytdlp_release")
             ejs_rel: Optional[WheelRelease] = checked.get("ejs_release")
 
             if not force and not checked.get("update_available"):
@@ -480,6 +587,15 @@ def perform_update(
                     "error": "",
                     "state": st,
                 }
+
+            # If ETag 304 cache hit while an update is needed (e.g. after rollback to bundled), fetch wheel metadata now
+            if ytdlp_rel is None:
+                ytdlp_rel = fetch_pypi_wheel_release("yt-dlp", PYPI_YTDLP_URL, proxy_url=proxy_url)
+            if ejs_rel is None:
+                try:
+                    ejs_rel = fetch_pypi_wheel_release("yt-dlp-ejs", PYPI_EJS_URL, proxy_url=proxy_url)
+                except Exception as e:
+                    logger.debug("Не удалось получить метаданные yt-dlp-ejs перед установкой: %s", e)
 
             overlay_root = get_ytdlp_overlay_root()
             staging_dir = overlay_root / f"staging_{uuid.uuid4().hex[:8]}"

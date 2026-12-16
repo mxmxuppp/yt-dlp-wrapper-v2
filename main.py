@@ -135,8 +135,8 @@ def _configure_logging(is_daemon: bool = False) -> None:
         handlers.append(
             RotatingFileHandler(
                 str(log_path),
-                maxBytes=1_000_000,
-                backupCount=1,
+                maxBytes=2_000_000,
+                backupCount=2,
                 encoding="utf-8",
             )
         )
@@ -144,10 +144,15 @@ def _configure_logging(is_daemon: bool = False) -> None:
         pass
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
+        format="%(asctime)s [%(levelname)s][%(process)d] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers,
     )
+    try:
+        from core.diagnostics import install_exception_hooks
+        install_exception_hooks("daemon" if is_daemon else "ui")
+    except Exception:
+        pass
 
 
 def _handle_integration_cli(args: list[str]) -> bool:
@@ -281,6 +286,15 @@ def main() -> None:
 
     if _handle_integration_cli(args):
         return
+
+    try:
+        from core.diagnostics import log_session_header
+        log_session_header(
+            "daemon" if is_daemon_mode else "ui",
+            extra={"args": " ".join(args) if args else "(none)"},
+        )
+    except Exception:
+        pass
 
     # Resident Daemon mode (NEVER loads yt-dlp, quickjs, pywebview, PIL, mutagen, tkinter)
     if is_daemon_mode:

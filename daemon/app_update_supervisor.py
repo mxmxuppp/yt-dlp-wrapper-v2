@@ -105,7 +105,11 @@ class AppUpdateSupervisor:
 
     def check_now(self) -> Dict[str, Any]:
         try:
-            res = check_for_app_update(proxy_url=self._get_proxy_url(), store=self.store)
+            res = check_for_app_update(
+                proxy_url=self._get_proxy_url(),
+                store=self.store,
+                fetch_checksum=False,
+            )
             return {
                 "ok": True,
                 "error": "",
